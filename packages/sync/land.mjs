@@ -915,9 +915,9 @@ async function fetchIntegrated(db, state, s) {
   // it the completeness gate would report every deed-less survey as missing DEEDS forever, and
   // `fetch` would re-fetch it on every run.
   writeRows(db, 'record_set', [
-    { uid: recordSetUid(s.uid, 'INTEGRATED'), survey_uid: s.uid, record_type: 'INTEGRATED', doc_count: 1, as_of: null, blob_sha: html },
+    { uid: recordSetUid(s.uid, 'INTEGRATED'), survey_uid: s.uid, record_type: 'INTEGRATED', doc_count: 1, as_of: null, blob_sha: html.uid },
     // The deeds table is part of the same captured page, so it points at the same bytes.
-    { uid: recordSetUid(s.uid, 'DEEDS'), survey_uid: s.uid, record_type: 'DEEDS', doc_count: deeds.length, as_of: null, blob_sha: deeds.length ? html : null },
+    { uid: recordSetUid(s.uid, 'DEEDS'), survey_uid: s.uid, record_type: 'DEEDS', doc_count: deeds.length, as_of: null, blob_sha: deeds.length ? html.uid : null },
   ]);
 
   return {
@@ -1273,14 +1273,40 @@ async function fetchIrcms(db, s) {
 
 /** Every live survey, with its place codes, its dropdown keys and the record types it lacks. */
 function surveysWithGaps(db, { only } = {}) {
+  // A record type counts as HELD only if this laptop actually holds the bytes it points at.
+  //
+  // "There is a row" is not the same as "there is a document". A row imported from the phone
+  // names a blob whose bytes live on the phone, so a laptop that trusts the row will report the
+  // survey complete, push a manifest naming bytes it never had, and leave the document
+  // unrecoverable the moment the phone is wiped. Measured on the real tablet import: 29 vf_scan
+  // rows across 5 surveys pointed at bytes this laptop had never seen.
+  //
+  // Where the documents live, per type:
+  //   INTEGRATED / DEEDS -> record_set.blob_sha (the captured page)
+  //   VF712              -> every vf_scan.blob_sha for the survey
+  //   IRCMS              -> every ircms_order.blob_sha under the survey's cases
+  const haveBlob = (sha) => !!sha && existsSync(blobPath(sha));
+  const scansBySurvey = new Map();
+  for (const r of db.prepare('SELECT survey_uid, blob_sha FROM vf_scan WHERE deleted = 0').all()) {
+    if (!scansBySurvey.has(r.survey_uid)) scansBySurvey.set(r.survey_uid, []);
+    scansBySurvey.get(r.survey_uid).push(r.blob_sha);
+  }
+  const ordersBySurvey = new Map();
+  for (const r of db.prepare(
+    'SELECT c.survey_uid AS survey_uid, o.blob_sha AS blob_sha FROM ircms_order o ' +
+    'JOIN ircms_case c ON c.uid = o.case_uid WHERE o.deleted = 0 AND c.deleted = 0').all()) {
+    if (!ordersBySurvey.has(r.survey_uid)) ordersBySurvey.set(r.survey_uid, []);
+    ordersBySurvey.get(r.survey_uid).push(r.blob_sha);
+  }
+
   const held = new Map();
-  // An INTEGRATED row without a blob_sha is a row, not a record: the captured page is the document
-  // dad actually opens, and a restore that downloads bytes it cannot name is no restore at all. So
-  // completeness means "I hold the document", not "I hold a row". The other three types keep their
-  // documents in child rows (vf_scan / ircms_order / the deed table), which carry their own
-  // blob_sha, so only INTEGRATED is gated on it here.
-  for (const r of db.prepare('SELECT survey_uid, record_type, blob_sha FROM record_set WHERE deleted = 0').all()) {
-    if (r.record_type === 'INTEGRATED' && !r.blob_sha) continue;
+  for (const r of db.prepare('SELECT survey_uid, record_type, doc_count, blob_sha FROM record_set WHERE deleted = 0').all()) {
+    let ok;
+    if (r.record_type === 'INTEGRATED') ok = haveBlob(r.blob_sha);
+    else if (r.record_type === 'DEEDS') ok = !r.doc_count || haveBlob(r.blob_sha);
+    else if (r.record_type === 'VF712') ok = (scansBySurvey.get(r.survey_uid) ?? []).every(haveBlob);
+    else ok = (ordersBySurvey.get(r.survey_uid) ?? []).every(haveBlob);
+    if (!ok) continue;
     if (!held.has(r.survey_uid)) held.set(r.survey_uid, new Set());
     held.get(r.survey_uid).add(r.record_type);
   }
