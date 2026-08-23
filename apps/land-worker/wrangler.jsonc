@@ -8,11 +8,11 @@
   "compatibility_flags": ["nodejs_compat"],
 
   // Routes on the existing zone. spine already owns /users/*, /syncs/* and
-  // /api/* — this Worker must never claim those. /land-canary/* proves route
-  // precedence before any device is pointed here; delete once verified.
+  // /api/* — this Worker must never claim those. A /land-canary/* route proved
+  // precedence over the Pages site before any device was pointed here, and was
+  // removed once verified; docs/RUNBOOK-land-worker.md carries its replacement.
   "routes": [
-    { "pattern": "kirtanjain.com/land/*", "zone_name": "kirtanjain.com" },
-    { "pattern": "kirtanjain.com/land-canary/*", "zone_name": "kirtanjain.com" }
+    { "pattern": "kirtanjain.com/land/*", "zone_name": "kirtanjain.com" }
   ],
 
   "d1_databases": [

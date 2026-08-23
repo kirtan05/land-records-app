@@ -19,10 +19,6 @@ export default {
     const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
     const method = request.method.toUpperCase();
 
-    if (method === "GET" && path === "/land-canary/ping") {
-      return json({ ok: true, worker: "land-worker" });
-    }
-
     if (method === "POST" && path === "/land/devices") {
       return registerDevice(request, env);
     }
