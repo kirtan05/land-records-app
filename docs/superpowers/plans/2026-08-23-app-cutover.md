@@ -61,7 +61,8 @@ All paths relative to `apps/android/app/src/main/java/com/landrecords/app/` unle
 | `ui/settings/SettingsScreen.kt` | gains the "Backfill data" row; loses the Handover row. |
 | `ui/library/*`, `ui/survey/*`, `ui/marked/*`, `ui/nav/AppNav.kt` | re-keyed from `Long` ids to `place`/`survey` uids. |
 | `apps/android/app/build.gradle.kts` | `buildConfig = true` + the `LAND_TOKEN` field; `testOptions { unitTests.isReturnDefaultValues = true }`; `androidx.sqlite:sqlite-framework`. |
-| `apps/android/app/src/test/java/com/landrecords/app/sync/*.kt` | JVM tests for every pure function this plan adds. |
+| `data/storage/{Cases,VfScans,Entries,Deeds}Store.kt` | each gains `writeManifest(context, d, t, v, surveyNo, entries)` — the two lines `save(...)` already ends with, lifted so a restore can rewrite a manifest without pretending to be a capture. |
+| `apps/android/app/src/test/java/com/landrecords/app/{sync,data,data/place,data/restore,fetch}/*.kt` | JVM tests for every pure function this plan adds. |
 | **deleted** `ui/fetch/` (15 files, 5,031) · `data/sync/LegacyMigration.kt` (377) · `data/sync/MarkBackfill.kt` (98) · `data/storage/HandoverExport.kt` (126) + its test · `data/storage/SeedImporter.kt` (171) · `fetch/FetchBackfill.kt` (98) · `data/db/{Entities,Daos,Converters}.kt` (247) | |
 
 ---
@@ -471,7 +472,7 @@ git commit -m "feat(app): SyncRemote — land-worker client for manifest, presig
   - `Backfill.summary(state: State): String` — **pure**
   - `Backfill.state: StateFlow<State>`
   - `Backfill.start(app: Application)` / `suspend fun run(context: Context)`
-  - `Backfill.rerunFromZero(app: Application)` — clears the persisted cursor and replays the whole manifest. **This is the only way the idempotence claim is observable**; see Step 1's `replayReappliesEverything` test and Task 3 Step 5.
+  - `Backfill.rerunFromZero(app: Application)` — clears the persisted cursor and replays the whole manifest. **This is the only way the idempotence claim is observable**; see Task 3 Step 5.
 
 - [ ] **Step 1: Write the failing planner test**
 
@@ -869,7 +870,7 @@ In `apps/android/app/src/main/res/values/strings.xml`, beside the existing `back
     <string name="backfill_en">Backfill data</string>
 ```
 
-Leave `handover_gu` / `handover_en` alone for now — the Handover row is still live until Task 10.
+Leave `handover_gu` / `handover_en` alone for now — the Handover row is still live until Task 11.
 
 - [ ] **Step 2: Give `NavRow` a sub-line**
 
@@ -1091,7 +1092,7 @@ Expected: FAIL — unresolved reference `PlaceResolve`.
 
 - [ ] **Step 3: Write `data/place/PlaceResolve.kt`**
 
-Move the bodies of `LegacyMigration.resolveCodes` (line 316) and `resolveCodesBoth` (line 368) verbatim, and re-signature `placeIdOf` off the **six name strings** instead of `PropertyEntity` — the entity is deleted in Task 10 and this function must outlive it.
+Move the bodies of `LegacyMigration.resolveCodes` (line 316) and `resolveCodesBoth` (line 368) verbatim, and re-signature `placeIdOf` off the **six name strings** instead of `PropertyEntity` — the entity is deleted in Task 11 and this function must outlive it.
 
 ```kotlin
 package com.landrecords.app.data.place
@@ -1156,7 +1157,7 @@ object PlaceResolve {
 
 - [ ] **Step 4: Make `LegacyMigration` delegate**
 
-Replace the three moved function bodies in `data/sync/LegacyMigration.kt` with one-line delegations, so the file still compiles and its own `run()` still works until Task 10 deletes it:
+Replace the three moved function bodies in `data/sync/LegacyMigration.kt` with one-line delegations, so the file still compiles and its own `run()` still works until Task 11 deletes it:
 
 ```kotlin
     fun resolveCodes(context: Context, district: String, taluka: String, village: String) =
@@ -1417,6 +1418,28 @@ class LandQueriesTest {
         assertTrue(cards[1].counts.isEmpty())
     }
 
+    /**
+     * `record_set.blob_sha` is the column added on 2026-08-23 and it is the whole reason a
+     * restored record set can be turned back into a document. Dropping it in the mapper would
+     * not break a build — it would make Task 7's projection skip every INTEGRATED page and the
+     * completeness gate report a corpus of nothing.
+     */
+    @Test
+    fun recordSetCarriesItsBlobPointer() {
+        val r = LandQueries.toRecordSet(
+            mapOf("uid" to "s/INTEGRATED", "survey_uid" to "s", "record_type" to "INTEGRATED",
+                "doc_count" to 1L, "as_of" to null, "blob_sha" to "f".repeat(64), "mark" to null),
+        )
+        assertEquals("f".repeat(64), r.blobSha)
+        // VF712/IRCMS legitimately have none — their documents hang off vf_scan / ircms_order.
+        assertNull(
+            LandQueries.toRecordSet(
+                mapOf("uid" to "s/VF712", "survey_uid" to "s", "record_type" to "VF712",
+                    "doc_count" to 3L, "as_of" to null, "blob_sha" to null, "mark" to null),
+            ).blobSha,
+        )
+    }
+
     /** Unknown metadata renders "—" (CLAUDE.md). A mapper must not invent "". */
     @Test
     fun nullsStayNull() {
@@ -1533,7 +1556,7 @@ In `apps/android/.../data/sync/SyncDb.kt`, inside `createTables`, after the `_up
         db.execSQL("CREATE INDEX IF NOT EXISTS mark_target ON mark(target_uid)")
 ```
 
-and the same eight, as `db.exec(...)`, at the end of `createTables` in `packages/core/sync-db.mjs:34-41`.
+and the same eight, as `db.exec(...)`, at the end of `createTables` in `packages/core/sync-db.mjs` — after the `ALTER TABLE … ADD COLUMN` sweep and the `_updated` index, inside the same `for` loop's enclosing function. The two `createTables` must stay identical statement for statement.
 
 - [ ] **Step 6: Write `data/LandQueries.kt`**
 
@@ -1857,7 +1880,7 @@ In `LandRecordsRepository`, keep every existing member and add:
     /**
      * The raw SQLite handle. Room's RoomDatabase exposes `openHelper` too, so this line is
      * IDENTICAL before and after the schema collapse — which is why the reads below survive
-     * Task 10 without a single edit.
+     * Task 11 without a single edit.
      */
     private val sql: SupportSQLiteDatabase get() = db.openHelper.writableDatabase
 
@@ -1916,7 +1939,583 @@ git commit -m "feat(app): LandQueries — reads over the synced tables, with a g
 
 ---
 
-### Task 7: Flip Library and Survey Detail onto the synced tables
+### Task 7: The projection — turn restored bytes back into documents
+
+**A restore that stops at rows and blobs gives dad a library he can browse and cannot open.** This is the half the first draft of the plan left out, and it is not a polish task: `BlobStore` is `filesDir/blobs/<sha256>`, a flat directory of content-addressed files with no names and no types, invisible to every file manager and to every screen. What dad actually opens is the *projection* — `Documents/LandRecords/<District>/<Taluka>/<Village>/Survey <N>/Integrated Record.pdf` — and the four per-item JSON stores under `filesDir/source/<D>/<T>/<V>/<survey>/{ircms,vf712,entries,deeds}` that the Cases / Scans / Entries / Deeds lists read.
+
+Nothing in the wire format rebuilds either of those. The NDJSON carries rows; the blobs carry bytes; the *mapping* between them was, until 2026-08-23, held only in `RecordEntity.pdfPath` — a local column that is never synced. That is why `record_set.blob_sha` was added to both mirrors, and it is what this task consumes.
+
+The four record types do not restore the same way, because they are not stored the same way:
+
+| Type | Where the document is | What it takes to make it viewable |
+|---|---|---|
+| INTEGRATED | `record_set.blob_sha` → **the captured HTML page** (`land.mjs:858` writes `putBlob(page.content(), 'text/html')`) | load the HTML in a headless WebView and `WebViewCapture.renderPdf` |
+| DEEDS | the **same** HTML blob (`land.mjs:920`), null when `doc_count = 0` | same render; `deeds.json` comes from the `deed` / `deed_party` / `deed_link` rows |
+| VF712 | every `vf_scan.blob_sha`, each an `application/pdf` scan (`land.mjs:1039`) | project each scan, then `PdfMerge.merge` into one `VF-7-12.pdf` |
+| IRCMS | every `ircms_order.blob_sha` under the survey's cases, each `application/pdf` (`land.mjs:1245`) | project each order, then `PdfMerge.merge`; `cases.json` from the `ircms_case` rows |
+| (entries) | every `entry.blob_sha` + the extra pages listed in `entry.detail`, each an **image** (`land.mjs:746` uses `imageMime`) | `EntriesDownloader.imagesToPdf` per entry — the blobs are JPEG/PNG, not PDFs, and `PdfMerge` would reject them |
+
+That last row is the trap. The laptop stores old-entry (નોંધ) scans as the images AnyRoR serves; the app's `EntriesStore` expects a `.pdf` per entry, because the app's own fetch path ran them through `EntriesDownloader.imagesToPdf` before filing. **A projection that hard-links an entry blob to `entry_12.pdf` writes a JPEG with a `.pdf` name**, and the Entries list opens a file the PDF viewer refuses. The images go through `imagesToPdf`, and that is why `web/EntriesDownloader.kt` is on the retained list.
+
+`BlobStore.project` hard-links and falls back to a copy across filesystems, so projecting 54 MB of blobs costs almost no extra disk. `BlobStore.ingest` is the wrong call here and must not be used: it writes a `blob` **row** with `origin = "app"` and a fresh `updated_at`, which would fight the authoritative row that arrived in the batch and churn the merge for ever. This task supplies files, never rows.
+
+**Files:**
+- Create: `apps/android/app/src/main/java/com/landrecords/app/data/restore/Projection.kt`
+- Test: `apps/android/app/src/test/java/com/landrecords/app/data/restore/ProjectionPlanTest.kt`
+- Modify: `apps/android/app/src/main/java/com/landrecords/app/sync/Backfill.kt`, `ui/settings/SettingsScreen.kt`
+
+**Interfaces:**
+- Consumes: `LandQueries` + `SyncDb.query` (Task 6), `PlaceRow.englishName`, `BlobStore.project/exists/fileFor/bytes`, `LandRecordsStorage.surveyDir/pdfName`, `CasesStore/VfScansStore/EntriesStore/DeedsStore`, `WebViewCapture.renderPdf`, `PdfMerge.merge`, `EntriesDownloader.imagesToPdf`, `HeadlessWebView`.
+- Produces:
+  - `Projection.completeness(rows): Map<String, Set<RecordType>>` — **pure**, the app's half of `land.mjs:1275`
+  - `Projection.Item` / `Projection.planFor(...)` — **pure**
+  - `suspend fun Projection.run(context, onProgress): Report`
+  - `Backfill.Phase.PROJECT`, `State.surveysProjected`
+
+- [ ] **Step 1: Write the failing completeness test**
+
+The completeness rule is the one piece of this task that is a pure function, it is the acceptance criterion for the entire plan, and it already exists in JavaScript — so it is written twice and held to the same shape, exactly like every other rule in this repo.
+
+`apps/android/app/src/test/java/com/landrecords/app/data/restore/ProjectionPlanTest.kt`:
+
+```kotlin
+package com.landrecords.app.data.restore
+
+import com.landrecords.app.data.model.RecordType
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The app's half of land.mjs:1275 `surveysWithGaps`.
+ *
+ * "There is a row" is not "there is a document". A row imported from another device names a blob
+ * whose bytes live on that device; a machine that trusts the row reports the survey complete,
+ * pushes a manifest naming bytes it never had, and leaves the document unrecoverable the moment
+ * the other device is wiped. Measured on the real tablet import: 29 vf_scan rows across 5
+ * surveys pointed at bytes the laptop had never seen.
+ *
+ * So HELD means: this device holds the bytes. Nothing else counts, and in particular no sha
+ * comparison and no SyncDb.fingerprint match is ever used as the acceptance signal.
+ */
+class ProjectionPlanTest {
+
+    private val a = "a".repeat(64)
+    private val b = "b".repeat(64)
+    private val c = "c".repeat(64)
+
+    private fun rs(survey: String, type: String, count: Long, sha: String?) =
+        Projection.RecordSetFact(surveyUid = survey, type = type, docCount = count.toInt(), blobSha = sha)
+
+    @Test
+    fun integratedNeedsItsPageBytes() {
+        val held = setOf(a)
+        assertEquals(
+            setOf(RecordType.INTEGRATED),
+            Projection.completeness(
+                recordSets = listOf(rs("s", "INTEGRATED", 1, a)),
+                scansBySurvey = emptyMap(), ordersBySurvey = emptyMap(), holds = held::contains,
+            )["s"],
+        )
+        // Same row, bytes absent: NOT held. This is the whole point.
+        assertTrue(
+            Projection.completeness(
+                recordSets = listOf(rs("s", "INTEGRATED", 1, a)),
+                scansBySurvey = emptyMap(), ordersBySurvey = emptyMap(), holds = { false },
+            )["s"].isNullOrEmpty(),
+        )
+    }
+
+    /**
+     * doc_count = 0 on a DEEDS row is "checked, none found" — a real answer, not a gap. Without
+     * this branch every deed-less survey reports missing DEEDS for ever and re-queues on every run.
+     */
+    @Test
+    fun deedsWithNoDeedsAreComplete() {
+        val out = Projection.completeness(
+            recordSets = listOf(rs("s", "DEEDS", 0, null)),
+            scansBySurvey = emptyMap(), ordersBySurvey = emptyMap(), holds = { false },
+        )
+        assertEquals(setOf(RecordType.DEEDS), out["s"])
+    }
+
+    /** VF712 and IRCMS hold only when EVERY child blob is held — one missing scan is a gap. */
+    @Test
+    fun vf712NeedsEveryScan() {
+        val rows = listOf(rs("s", "VF712", 2, null))
+        assertEquals(
+            setOf(RecordType.VF712),
+            Projection.completeness(rows, mapOf("s" to listOf(b, c)), emptyMap(), setOf(b, c)::contains)["s"],
+        )
+        assertTrue(
+            Projection.completeness(rows, mapOf("s" to listOf(b, c)), emptyMap(), setOf(b)::contains)["s"].isNullOrEmpty(),
+        )
+    }
+
+    @Test
+    fun ircmsNeedsEveryOrder() {
+        val rows = listOf(rs("s", "IRCMS", 1, null))
+        assertEquals(
+            setOf(RecordType.IRCMS),
+            Projection.completeness(rows, emptyMap(), mapOf("s" to listOf(b)), setOf(b)::contains)["s"],
+        )
+    }
+
+    /** An entry scan is an IMAGE, never a PDF. Naming it .pdf is how the Entries list breaks. */
+    @Test
+    fun entryScansAreImagesAndNeedWrapping() {
+        assertTrue(Projection.needsPdfWrap("image/jpeg"))
+        assertTrue(Projection.needsPdfWrap("image/png"))
+        assertTrue(!Projection.needsPdfWrap("application/pdf"))
+        // Unknown mime: wrap nothing, project as-is. Guessing produces a corrupt file with a
+        // confident name, which is worse than a file the viewer refuses honestly.
+        assertTrue(!Projection.needsPdfWrap(""))
+    }
+}
+```
+
+- [ ] **Step 2: Run to verify it fails**
+
+```fish
+cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest --tests '*ProjectionPlanTest'
+```
+
+Expected: FAIL — unresolved reference `Projection`.
+
+- [ ] **Step 3: Write `data/restore/Projection.kt`**
+
+```kotlin
+package com.landrecords.app.data.restore
+
+import android.content.Context
+import com.landrecords.app.data.LandQueries
+import com.landrecords.app.data.PlaceRow
+import com.landrecords.app.data.model.RecordType
+import com.landrecords.app.data.storage.BlobStore
+import com.landrecords.app.data.storage.CasesStore
+import com.landrecords.app.data.storage.DeedsStore
+import com.landrecords.app.data.storage.EntriesStore
+import com.landrecords.app.data.storage.LandRecordsStorage
+import com.landrecords.app.data.storage.VfScansStore
+import com.landrecords.app.data.sync.SyncDb
+import com.landrecords.app.fetch.HeadlessWebView
+import com.landrecords.app.web.EntriesDownloader
+import com.landrecords.app.web.PdfMerge
+import com.landrecords.app.web.WebViewCapture
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Rebuild what dad actually opens, from what the backfill actually downloaded.
+ *
+ * BlobStore holds bytes under a sha; the synced rows say what each sha IS. This walks the
+ * pointers — record_set.blob_sha, vf_scan.blob_sha, entry.blob_sha (+ entry.detail's extra
+ * pages), ircms_order.blob_sha — and writes:
+ *
+ *   Documents/LandRecords/<D>/<T>/<V>/Survey <N>/{Integrated Record,VF-7-12,Deeds,iRCMS Cases}.pdf
+ *   filesDir/source/<D>/<T>/<V>/<survey>/{ircms/cases.json, vf712/vf712.json,
+ *                                         entries/entries.json, deeds/deeds.json} + their PDFs
+ *
+ * It is IDEMPOTENT and re-runnable: BlobStore.project short-circuits when the destination
+ * already has the right length, and every manifest is rewritten from rows rather than merged.
+ * Run it again after any backfill; run it again when a folder looks wrong.
+ *
+ * It writes NO rows. BlobStore.ingest would record a `blob` row with origin="app" and a fresh
+ * updated_at, which fights the authoritative row that came in on the wire and churns the merge
+ * for ever. project() only moves bytes.
+ */
+object Projection {
+
+    // ---- pure ------------------------------------------------------------
+
+    /** The columns of `record_set` completeness reads. Flattened so the rule can be tested. */
+    data class RecordSetFact(val surveyUid: String, val type: String, val docCount: Int, val blobSha: String?)
+
+    /**
+     * Which record types this device actually HOLDS, per survey — the app's half of
+     * land.mjs:1275 `surveysWithGaps`. [holds] answers "are these bytes on this device".
+     *
+     * Deliberately not a sha or fingerprint comparison against the laptop: two devices converge
+     * on DOCUMENTS, and they legitimately differ in rows neither will ever both have.
+     */
+    fun completeness(
+        recordSets: List<RecordSetFact>,
+        scansBySurvey: Map<String, List<String?>>,
+        ordersBySurvey: Map<String, List<String?>>,
+        holds: (String) -> Boolean,
+    ): Map<String, Set<RecordType>> {
+        val have = (fun(sha: String?) = sha != null && holds(sha))
+        val out = HashMap<String, MutableSet<RecordType>>()
+        for (r in recordSets) {
+            val type = runCatching { RecordType.valueOf(r.type) }.getOrNull() ?: continue
+            val ok = when (type) {
+                RecordType.INTEGRATED -> have(r.blobSha)
+                // doc_count 0 is "checked, none found" — a real answer, not a gap.
+                RecordType.DEEDS -> r.docCount == 0 || have(r.blobSha)
+                RecordType.VF712 -> (scansBySurvey[r.surveyUid] ?: emptyList()).all(have)
+                RecordType.IRCMS -> (ordersBySurvey[r.surveyUid] ?: emptyList()).all(have)
+            }
+            if (ok) out.getOrPut(r.surveyUid) { LinkedHashSet() }.add(type)
+        }
+        return out
+    }
+
+    /**
+     * True when a blob's bytes are an image that has to be wrapped into a PDF before it can be
+     * filed under a .pdf name. Entry scans are JPEG/PNG on the laptop (land.mjs:746 stores them
+     * with imageMime); VF-7/12 scans and iRCMS orders are already PDFs.
+     *
+     * An unknown mime is NOT wrapped: producing a confident-looking file from bytes we cannot
+     * identify is worse than a file the viewer refuses honestly.
+     */
+    fun needsPdfWrap(mime: String?): Boolean = mime == "image/jpeg" || mime == "image/png"
+
+    // ---- the walk --------------------------------------------------------
+
+    data class Report(
+        val surveys: Int = 0,
+        val filesWritten: Int = 0,
+        val rendered: Int = 0,
+        val missingBytes: Int = 0,
+        val complete: Int = 0,
+        val partial: Int = 0,
+    )
+
+    suspend fun run(context: Context, onProgress: (Report) -> Unit = {}): Report = withContext(Dispatchers.IO) {
+        val db = com.landrecords.app.data.db.AppDatabase.get(context).openHelper.writableDatabase
+        var report = Report()
+
+        // One pass to build the place lookup; a per-survey PLACE_BY_ID would be N queries for
+        // a table with tens of rows.
+        val places = SyncDb.query(db, LandQueries.PLACES).map(LandQueries::toPlace).associateBy { it.placeId }
+        val mimes = SyncDb.query(db, "SELECT uid, mime FROM blob WHERE deleted = 0")
+            .associate { (it["uid"] as String) to (it["mime"] as? String) }
+
+        val surveys = SyncDb.query(db, LandQueries.SURVEY_CARDS).let(LandQueries::foldCards).map { it.survey }
+        for (survey in surveys) {
+            val place = places[survey.placeId] ?: continue // a survey with no place is not projectable
+            val d = place.englishName(context, PlaceRow.Level.DISTRICT)
+            val t = place.englishName(context, PlaceRow.Level.TALUKA)
+            val v = place.englishName(context, PlaceRow.Level.VILLAGE)
+            if (d.isBlank() || t.isBlank() || v.isBlank()) continue // never write a folder called ""
+
+> **CORRECTION — the four `File(...).writeBytes(...)` writes below do not work on this app.**
+>
+> `AndroidManifest.xml` caps `WRITE_EXTERNAL_STORAGE` at `maxSdkVersion="28"`, there is no
+> `requestLegacyExternalStorage` and no `MANAGE_EXTERNAL_STORAGE`, and `targetSdk = 36`. A `File`
+> write into `Documents/LandRecords` throws `EACCES` on API 29+. That is exactly why
+> `LibraryWriter.writeRecord` branches to `writeViaMediaStore` on Q+ and `LibraryAccess`
+> resolves stored paths through `MediaStore`. `LandRecordsStorage.surveyDir` has no caller in
+> the tree today; Projection would be its first, and it would fail on every supported device.
+>
+> Second defect in the same call: `surveyDir` builds `"Survey ${surveyNo.trim()}"` with the `/`
+> intact, while `LibraryWriter` writes `"Survey ${surveyNo.trim().replace('/','_')}"`. Survey
+> `221/p` would project to a *nested* `Survey 221/p/` directory that no other code path reads.
+>
+> **Do this instead:** make `LibraryWriter.writeViaMediaStore` `internal` (it is already the
+> single place that gets the relative path, the mime and the overwrite-delete right) and route
+> every projection write through it, passing the same `district/taluka/village/Survey <safe>`
+> relative directory `writeRecord` uses. Keep the pre-Q `File` branch it already has.
+
+            val dir = LandRecordsStorage.surveyDir(d, t, v, survey.surveyNo)
+            report = report.copy(surveys = report.surveys + 1)
+
+            // ---- INTEGRATED / DEEDS: re-render the captured page -----------
+            val sets = SyncDb.query(db, LandQueries.RECORD_SETS, survey.uid).map(LandQueries::toRecordSet)
+            val integrated = sets.firstOrNull { it.type == RecordType.INTEGRATED }
+            val html = integrated?.blobSha?.let { BlobStore.bytes(context, it) }
+            if (html != null) {
+                // The bytes are the page as it came off AnyRoR. Everything the app used to save
+                // is derivable from them, which is why the laptop keeps them and not the PDF:
+                // a re-fetch that changes nothing costs nothing, and the render can be redone
+                // with a better stylesheet later.
+                //
+                // Write the re-render source where the app's own fetch path writes it, so
+                // Regenerate and Export find it exactly where they always have.
+                File(context.filesDir, "source/$d/$t/$v/${survey.surveyNo.trim().replace('/', '_')}")
+                    .apply { mkdirs() }
+                    .let { File(it, "integrated.html").writeText(String(html, Charsets.UTF_8)) }
+
+                renderHtmlToPdf(context, html)?.let { pdf ->
+                    File(dir.apply { mkdirs() }, LandRecordsStorage.pdfName(RecordType.INTEGRATED)).writeBytes(pdf)
+                    report = report.copy(filesWritten = report.filesWritten + 1, rendered = report.rendered + 1)
+                    val deeds = sets.firstOrNull { it.type == RecordType.DEEDS }
+                    // Deeds ride the SAME page (the memory note, and §6) — same bytes, own name.
+                    if (deeds != null && deeds.docCount > 0) {
+                        File(dir, LandRecordsStorage.pdfName(RecordType.DEEDS)).writeBytes(pdf)
+                        report = report.copy(filesWritten = report.filesWritten + 1)
+                    }
+                }
+            } else if (integrated != null) {
+                report = report.copy(missingBytes = report.missingBytes + 1)
+            }
+
+            projectVf712(context, db, survey.uid, d, t, v, survey.surveyNo, dir)
+            projectEntries(context, db, survey.uid, d, t, v, survey.surveyNo, mimes)
+            projectIrcms(context, db, survey.uid, d, t, v, survey.surveyNo, dir)
+            projectDeeds(context, db, survey.uid, survey.placeId, d, t, v, survey.surveyNo)
+
+            onProgress(report)
+        }
+
+        // ---- the acceptance number, computed the same way the laptop computes it ----
+        val facts = SyncDb.query(db, "SELECT survey_uid, record_type, doc_count, blob_sha FROM record_set WHERE deleted = 0")
+            .map { RecordSetFact(it["survey_uid"] as String, it["record_type"] as? String ?: "", ((it["doc_count"] as? Number)?.toInt() ?: 0), it["blob_sha"] as? String) }
+        val scans = SyncDb.query(db, "SELECT survey_uid, blob_sha FROM vf_scan WHERE deleted = 0")
+            .groupBy({ it["survey_uid"] as String }, { it["blob_sha"] as? String })
+        val orders = SyncDb.query(
+            db,
+            "SELECT c.survey_uid AS survey_uid, o.blob_sha AS blob_sha FROM ircms_order o " +
+                "JOIN ircms_case c ON c.uid = o.case_uid WHERE o.deleted = 0 AND c.deleted = 0",
+        ).groupBy({ it["survey_uid"] as String }, { it["blob_sha"] as? String })
+        val held = completeness(facts, scans, orders) { BlobStore.exists(context, it) }
+        report = report.copy(
+            complete = held.count { it.value.size == RecordType.values().size },
+            partial = held.count { it.value.size in 1 until RecordType.values().size },
+        )
+        android.util.Log.i("LR", "projection: $report")
+        report
+    }
+
+    /**
+     * Render captured HTML to a PDF the way the app's own fetch path does — Chrome's print
+     * engine through WebViewCapture, falling back to the canvas paginator. A headless WebView
+     * per survey is expensive, so it is created once per call and reused.
+     */
+    private suspend fun renderHtmlToPdf(context: Context, html: ByteArray): ByteArray? = runCatching {
+        val host = HeadlessWebView.create(context)
+        try {
+            withContext(Dispatchers.Main) {
+                host.webView.loadDataWithBaseURL(
+                    "https://anyror.gujarat.gov.in/", String(html, Charsets.UTF_8), "text/html", "utf-8", null,
+                )
+            }
+            host.awaitNextLoad()
+            WebViewCapture.renderPdf(host.webView, context.cacheDir)
+        } finally {
+            host.destroy()
+        }
+    }.onFailure { android.util.Log.w("LR", "projection render failed: ${it.message}") }.getOrNull()
+
+    private suspend fun projectVf712(
+        context: Context, db: androidx.sqlite.db.SupportSQLiteDatabase, surveyUid: String,
+        d: String, t: String, v: String, surveyNo: String, dir: File,
+    ) {
+        val rows = SyncDb.query(db, "SELECT * FROM vf_scan WHERE survey_uid = ? AND deleted = 0 ORDER BY uid", surveyUid)
+        if (rows.isEmpty()) return
+        val store = VfScansStore.dir(context, d, t, v, surveyNo).apply { mkdirs() }
+        val parts = ArrayList<ByteArray>()
+        val entries = ArrayList<VfScansStore.ScanEntry>()
+        rows.forEachIndexed { i, r ->
+            val sha = r["blob_sha"] as? String ?: return@forEachIndexed
+            val name = "scan_$i.pdf"
+            if (!BlobStore.project(context, sha, File(store, name))) return@forEachIndexed
+            BlobStore.bytes(context, sha)?.let(parts::add)
+            entries.add(
+                VfScansStore.ScanEntry(
+                    index = i, period = r["period"] as? String ?: "", thok = r["thok"] as? String ?: "",
+                    block = r["block"] as? String ?: "", oldSurvey = r["old_survey"] as? String ?: "",
+                    status = "Ok", file = name,
+                    // mark is user-authored and OUT of scope for this migration — dad re-marks.
+                    mark = null,
+                ),
+            )
+        }
+        VfScansStore.writeManifest(context, d, t, v, surveyNo, entries)
+        PdfMerge.merge(parts, context.cacheDir)?.let {
+            File(dir.apply { mkdirs() }, LandRecordsStorage.pdfName(RecordType.VF712)).writeBytes(it)
+        }
+    }
+
+    private suspend fun projectEntries(
+        context: Context, db: androidx.sqlite.db.SupportSQLiteDatabase, surveyUid: String,
+        d: String, t: String, v: String, surveyNo: String, mimes: Map<String, String?>,
+    ) {
+        val rows = SyncDb.query(db, "SELECT * FROM entry WHERE survey_uid = ? AND deleted = 0 ORDER BY uid", surveyUid)
+        if (rows.isEmpty()) return
+        val store = EntriesStore.dir(context, d, t, v, surveyNo).apply { mkdirs() }
+        val items = ArrayList<EntriesStore.EntryItem>()
+        for (r in rows) {
+            val number = r["entry_number"] as? String ?: continue
+            val red = (r["entry_type"] as? String) == "old"
+            // detail carries {"pages":[sha,…]} for a multi-page scan; blob_sha is page 1.
+            val pages = runCatching {
+                val det = r["detail"] as? String ?: return@runCatching emptyList<String>()
+                val arr = org.json.JSONObject(det).optJSONArray("pages") ?: return@runCatching emptyList<String>()
+                (0 until arr.length()).map { arr.getString(it) }
+            }.getOrDefault(emptyList()).ifEmpty { listOfNotNull(r["blob_sha"] as? String) }
+
+            var fileName = ""
+            if (pages.isNotEmpty()) {
+                val bytes = pages.mapNotNull { BlobStore.bytes(context, it) }
+                // The laptop stores entry scans as the IMAGES AnyRoR serves. EntriesStore — and
+                // the Entries screen — expect a PDF. Hard-linking a JPEG to entry_12.pdf writes
+                // a file with a lying extension that the viewer refuses; wrap it instead, the
+                // same way the app's own fetch path did (AnyRorDriver.kt:499).
+                val pdf = if (pages.any { needsPdfWrap(mimes[it]) }) {
+                    EntriesDownloader.imagesToPdf(bytes, number)
+                } else {
+                    PdfMerge.merge(bytes, context.cacheDir)
+                }
+                if (pdf != null) {
+                    fileName = "entry_${number.trim().replace(Regex("[^A-Za-z0-9]"), "_")}.pdf"
+                    File(store, fileName).writeBytes(pdf)
+                }
+            }
+            items.add(EntriesStore.EntryItem(number = number, red = red, file = fileName, mark = null))
+        }
+        EntriesStore.writeManifest(context, d, t, v, surveyNo, items)
+    }
+
+    private suspend fun projectIrcms(
+        context: Context, db: androidx.sqlite.db.SupportSQLiteDatabase, surveyUid: String,
+        d: String, t: String, v: String, surveyNo: String, dir: File,
+    ) {
+        val cases = SyncDb.query(db, "SELECT * FROM ircms_case WHERE survey_uid = ? AND deleted = 0 ORDER BY uid", surveyUid)
+        if (cases.isEmpty()) return
+        val store = CasesStore.dir(context, d, t, v, surveyNo).apply { mkdirs() }
+        val entries = ArrayList<CasesStore.CaseEntry>()
+        val parts = ArrayList<ByteArray>()
+        cases.forEachIndexed { i, c ->
+            val key = (c["survno"] as? String).orEmpty().ifBlank { (i + 1).toString() }
+                .trim().replace(Regex("[^A-Za-z0-9]"), "_")
+            val orders = SyncDb.query(
+                db, "SELECT * FROM ircms_order WHERE case_uid = ? AND deleted = 0 ORDER BY ordinal", c["uid"] as String,
+            )
+            var orderName = ""
+            for (o in orders) {
+                val sha = o["blob_sha"] as? String ?: continue
+                orderName = "case_${key}_order.pdf"
+                if (BlobStore.project(context, sha, File(store, orderName))) {
+                    BlobStore.bytes(context, sha)?.let(parts::add)
+                }
+            }
+            entries.add(
+                CasesStore.CaseEntry(
+                    sr = (i + 1).toString(), dataId = c["data_id"] as? String ?: "",
+                    caseNo = c["case_no"] as? String ?: "", status = c["case_status"] as? String ?: "",
+                    office = c["office"] as? String ?: "", dtv = c["dtv"] as? String ?: "",
+                    parties = c["parties"] as? String ?: "", survno = c["survno"] as? String ?: "",
+                    hasOrder = orderName.isNotEmpty(),
+                    // The synced schema has NO per-case detail blob — ircms_case carries no
+                    // blob_sha, only ircms_order does. So a restored case has its metadata and
+                    // its order scan, and no detail print. That is honest and it is visible:
+                    // the Cases screen hides the View pill on an empty detailFile rather than
+                    // opening nothing. Do not invent a filename here.
+                    detailFile = "", orderFile = orderName, mark = null,
+                ),
+            )
+        }
+        CasesStore.writeManifest(context, d, t, v, surveyNo, entries)
+        PdfMerge.merge(parts, context.cacheDir)?.let {
+            File(dir.apply { mkdirs() }, LandRecordsStorage.pdfName(RecordType.IRCMS)).writeBytes(it)
+        }
+    }
+
+    private suspend fun projectDeeds(
+        context: Context, db: androidx.sqlite.db.SupportSQLiteDatabase, surveyUid: String, placeId: String,
+        d: String, t: String, v: String, surveyNo: String,
+    ) {
+        // A deed belongs to a PLACE and reaches a survey through deed_link — one document
+        // legitimately touches several surveys, so this joins rather than filtering.
+        val rows = SyncDb.query(
+            db,
+            "SELECT dd.* FROM deed dd JOIN deed_link dl ON dl.deed_uid = dd.uid AND dl.deleted = 0 " +
+                "WHERE dl.survey_uid = ? AND dd.deleted = 0 ORDER BY dd.doc_year, dd.doc_no",
+            surveyUid,
+        )
+        if (rows.isEmpty()) return
+        val deeds = rows.map { r ->
+            val parties = SyncDb.query(
+                db, "SELECT * FROM deed_party WHERE deed_uid = ? AND deleted = 0 ORDER BY ordinal", r["uid"] as String,
+            ).map { DeedsStore.Party(it["party_type"] as? String ?: "", it["party_name"] as? String ?: "") }
+            DeedsStore.Deed(
+                office = r["office"] as? String ?: "", survey = surveyNo,
+                docYear = r["doc_year"] as? String ?: "", docNo = r["doc_no"] as? String ?: "",
+                docDate = r["doc_date"] as? String ?: "", amount = "",
+                parties = parties, file = "",
+            )
+        }
+        DeedsStore.writeManifest(context, d, t, v, surveyNo, deeds)
+    }
+}
+```
+
+Each of the four stores currently writes its manifest only from inside `save(...)`, which also expects freshly captured bytes. Add a `writeManifest(context, d, t, v, surveyNo, entries)` to each — it is the two lines `save` already ends with (`File(dir, MANIFEST).writeText(toJson(entries))`), lifted so a restore can call it without pretending to be a capture. Do not change `save`; it keeps calling the same helper.
+
+- [ ] **Step 4: Run the projection at the end of every backfill**
+
+In `sync/Backfill.kt`, add `PROJECT` to `Phase` and `surveysProjected` to `State`, and immediately before `_state.value = s.copy(running = false, phase = Phase.DONE)`:
+
+```kotlin
+            // Rows and bytes are in. Turn them back into documents — otherwise the Library
+            // renders and nothing in it opens. Failure here is NOT fatal to the restore: the
+            // bytes are safely stored and content-addressed, so the projection can be re-run
+            // any time without another download.
+            s = s.copy(phase = Phase.PROJECT)
+            _state.value = s
+            runCatching {
+                val r = com.landrecords.app.data.restore.Projection.run(context) {
+                    _state.value = s.copy(phase = Phase.PROJECT, surveysProjected = it.surveys)
+                }
+                s = s.copy(surveysProjected = r.surveys)
+                android.util.Log.i("LR", "projection: complete=${r.complete} partial=${r.partial} missingBytes=${r.missingBytes}")
+            }.onFailure { android.util.Log.w("LR", "projection failed (bytes are safe, re-runnable): ${it.message}") }
+```
+
+and extend `Backfill.summary` so the result line names documents, not just rows:
+
+```kotlin
+        return "$rows rows · $files files · ${humanBytes(s.bytesDownloaded)} · ${s.surveysProjected} surveys"
+```
+
+- [ ] **Step 5: Build, test, restore on the tablet**
+
+```fish
+cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest; and ./gradlew :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb logcat -c; and adb logcat -s LR
+```
+
+Settings → Backfill data. The run now ends with a `projection:` line naming `complete` / `partial` / `missingBytes`.
+
+- [ ] **Step 6: Check the tree against the laptop's — the acceptance test**
+
+```fish
+adb shell 'ls -R /sdcard/Documents/LandRecords | head -80'
+adb shell 'find /sdcard/Documents/LandRecords -name "*.pdf" | wc -l'
+adb shell run-as com.landrecords.app find files/source -name '*.json'
+```
+
+and on the laptop, the same corpus, **by completeness and never by sha**:
+
+```fish
+cd ~/Desktop/projects/irmsc
+node packages/sync/land.mjs status
+```
+
+What must hold:
+
+- every survey the laptop reports complete is complete on the device — same survey set, same record types,
+- `missingBytes` is **0**: a record set that names a blob the device does not hold means the backfill did not finish, not that the projection failed,
+- at least one Integrated PDF opens on the device and is the right survey,
+- an entry PDF opens (this is the image-wrapping path — if it fails to open, `needsPdfWrap` is reading a mime the `blob` rows do not carry),
+- the Cases / Scans / Entries / Deeds lists render from the restored JSON.
+
+**Do not compare `SyncDb.fingerprint(db)` with the laptop's, and do not diff row counts.** The two devices are converged when they hold the same documents; they legitimately differ in rows. A fingerprint mismatch here would send you chasing a merge bug that is not there.
+
+- [ ] **Step 7: Commit**
+
+```fish
+cd ~/Desktop/projects/irmsc
+git add apps/android/app/src
+git commit -m "feat(app): projection — rebuild Documents/LandRecords and the item stores from restored blobs"
+```
+
+---
+
+### Task 8: Flip Library and Survey Detail onto the synced tables
 
 These two screens are one navigation pair — Library is the only caller of the `survey` route — so they flip together or not at all. The `survey_uid` (`gj:15:03:029/221_P`) contains `:` and `/`, so it cannot be a bare path segment; it travels as an encoded **query** argument.
 
@@ -1924,12 +2523,18 @@ These two screens are one navigation pair — Library is the only caller of the 
 - Modify: `ui/nav/AppNav.kt`, `ui/library/LibraryViewModel.kt`, `ui/library/LibraryScreen.kt`, `ui/survey/SurveyDetailViewModel.kt`, `ui/survey/SurveyDetailScreen.kt`, `ui/site/SiteVisitScreen.kt`
 
 **Interfaces:**
-- Consumes: `observePlaces`, `observeSurveyCards`, `observeSurveyRow`, `observeRecordSets`, `setMarkOn` (Task 6).
+- Consumes: `observePlaces`, `observeSurveyCards`, `observeSurveyRow`, `observeRecordSets`, `setMarkOn` (Task 6); `PlaceRow.englishName` (Task 6 Step 6).
 - Produces: `Routes.survey(uid: String)`, `Routes.site(uid: String)`; `VillageChip.placeId: String`; `SurveyDetailUiState.survey: SurveyRow?`.
 
 - [ ] **Step 1: Carry uids as encoded query arguments**
 
-In `ui/nav/AppNav.kt`:
+In `ui/nav/AppNav.kt`, **first add the import the file does not have** — `Uri.encode`/`Uri.decode` are introduced by this step and `AppNav.kt` currently imports no `android.*` at all:
+
+```kotlin
+import android.net.Uri
+```
+
+then:
 
 ```kotlin
     const val SURVEY = "survey?uid={uid}&justAdded={justAdded}"
@@ -1939,6 +2544,8 @@ In `ui/nav/AppNav.kt`:
         "survey?uid=${Uri.encode(uid)}&justAdded=${justAdded ?: ""}"
     fun site(uid: String) = "site?uid=${Uri.encode(uid)}"
 ```
+
+**Re-signaturing `Routes.survey` breaks a caller in this same file, in this same step.** `AppNav.kt:145` — inside the `Routes.FETCH` composable — calls `Routes.survey(id, type.name)` with `id: Long`. After this change that is a type error, so the claim in Step 6 that the `ui/fetch/` blocks "still compile" is false unless they go. Step 6 deletes the three blocks that carry it.
 
 A query argument, not a path segment, because `Uri.encode` turns `gj:15:03:029/221_P` into `gj%3A15%3A03%3A029%2F221_P` and a path matcher would still split on the decoded `/`.
 
@@ -1983,17 +2590,35 @@ Both `composable` blocks take `navArgument("uid") { type = NavType.StringType; d
 
 Three gaps are real and must be handled, not papered over:
 
-- **`RecordEntity.pdfPath` has no synced equivalent.** `land.mjs:841` states it outright: *"The synced schema has no column pointing a record_set at its source blob; we do NOT add one."* `LibraryAccess.view/share(context, record?.pdfPath, …)` at `:232`/`:245` must instead **derive** `Documents/LandRecords/<D>/<T>/<V>/Survey <safeToken>/<name>.pdf` and stat it. When the file is not there, the View/Share pills are hidden — not shown pointing at nothing.
+- **`RecordEntity.pdfPath` is still local and still never synced — but the *pointer* is no longer lost.** `record_set.blob_sha` (added to both mirrors on 2026-08-23) names the bytes, and Task 7's projection has already written the file at `Documents/LandRecords/<D>/<T>/<V>/Survey <safeToken>/<name>.pdf`. So `LibraryAccess.view/share(context, record?.pdfPath, …)` at `:232`/`:245` **derives** that path — through `PlaceRow.englishName`, never through a second folder-name derivation — and stats it. Two independent facts now exist and they must be read in the right order: `blobSha != null` says *a document exists somewhere*; the file stat says *it is on this device, right here*. Show the View/Share pills only on the second. When `blobSha` is non-null and the file is absent, the projection has not run (or failed) — the right response is to leave the pills hidden and let a re-run fix it, never to show a pill that opens nothing.
 - **`RecordEntity.asOf`.** `record_set.as_of` is written `null` by the laptop on purpose (`land.mjs:904-905, 1042, 1242`) — the site's stamp goes on `survey.as_of`. So `:215-216` reads the **survey's** `as_of`, and renders `—` when it is null.
 - **`RecordEntity.fetchedAt` has no equivalent.** The nearest column, `record_set.updated_at`, is `MergeEngine.nextUpdatedAt` — a per-device merge clock, deliberately excluded from the content hash. **Never render it as a time.**
 
-`RecordCard`'s `onCases`/`onScans`/`onEntries`/`onDeeds` are already nullable with `= null` defaults (`ui/components/RecordCard.kt:39-64`), so passing `null` compiles and hides the pills. `onGet` and `onRegenerate` are **non-nullable** (`:50`, `:52`) — make them nullable, or give `onGet` its new job: enqueue. That is where `FetchQueue.enqueue` + `SyncRemote.postJob(surveyUid)` belong.
+`RecordCard`'s `onCases`/`onScans`/`onEntries`/`onDeeds`/`onViewAllEntries` are already nullable with `= null` defaults (`ui/components/RecordCard.kt:55-70`), so passing `null` compiles and hides the pills.
+
+**Four parameters are non-nullable, not two**, and the first draft of this plan named the wrong pair at the wrong lines. The actual signature is `onView: () -> Unit` (`:49`), `onRegenerate: () -> Unit` (`:50`), `onShare: () -> Unit` (`:51`), `onGet: () -> Unit` (`:52`). Every one of them is a problem after this task:
+
+- `onRegenerate` has no destination at all — `RegenerateScreen` goes in Step 6.
+- `onView`/`onShare` must disappear when the derived file is not on disk, and a no-op lambda is not the same thing: the pill still renders, dad still taps it, and nothing happens.
+- `onGet` gets a new job rather than losing one: `FetchQueue.enqueue` + `SyncRemote.postJob(surveyUid)`.
+
+So make `onView`, `onRegenerate` and `onShare` nullable with `= null` defaults, matching the four that already are, and hide each pill when its lambda is null. The alternative — a `hasFile: Boolean` parameter — is worse: it puts the decision in the card, and the card cannot see the filesystem.
 
 - [ ] **Step 6: Unwire the deleted-screen entry points**
 
 In `AppNav.kt`, `LibraryScreen(...)` loses `onFetch`, `onBatchIrcms`, `onFetchStatus`; `SurveyDetailScreen(...)` keeps only `onSiteVisit`; `AddPropertyScreen(onAddByAnyror = …)` drops the argument (it already defaults to `{}` at `ui/property/AddPropertyScreen.kt:74`) and the button at `:151` goes.
 
-The `ui/fetch/` `composable(...)` blocks stay routed and still compile — nothing navigates to them any more. They are deleted wholesale in Task 10, and leaving them reachable-by-route-only for one task is what keeps this task's diff reviewable.
+**Delete three `composable(...)` blocks now, not in Task 11:**
+
+- `Routes.FETCH` (`:135-156`) — this is the compile break. Its `onDoneNav` calls `Routes.survey(id, type.name)` with a `Long`, and `Routes.survey` now takes a `String` uid. There is no way to keep this block and keep Step 1.
+- `Routes.REGEN` (`:124-134`) — it compiles, but it is only reachable from the `onRegenerate` argument this step removes from `SurveyDetailScreen`, so leaving it is leaving a route nothing can reach that still pins `RegenerateScreen`.
+- `Routes.ANYROR_ADD` (`:165-172`) — same: `AddPropertyScreen` loses `onAddByAnyror` above, so nothing navigates here either.
+
+Remove their route constants and builders (`FETCH`, `REGEN`, `ANYROR_ADD`, `fetch()`, `regen()`) in the same edit, and the three imports they pin (`FetchScreen`, `IrcmsFetchScreen`, `Vf712FetchScreen`, `RegenerateScreen`, `AnyrorAddScreen`).
+
+The **read-only** `ui/fetch/` blocks stay routed and still compile: `IRCMS_CASES`, `VF_SCANS`, `ENTRIES`, `DEEDS`, `OLD_LINKS`, `FETCH_STATUS`, `IRCMS_BATCH`. They take a `Long` survey/property id, which this step does not change, and nothing navigates to them any more. Task 11 Step 5 decides their fate; leaving them reachable-by-route-only for three tasks is what keeps this task's diff reviewable.
+
+`Routes.SITE` changes shape here too, so its `composable` block's `navArgument("surveyId") { LongType }` becomes `navArgument("uid") { StringType; defaultValue = "" }` read through `uidArg` — that one is not a compile error, it is a silently empty screen, which is worse.
 
 `ui/site/SiteVisitScreen.kt:93` calls `app.repository.snapshot(surveyId)`; it becomes `repo.observeSurveyRow(uid)` + `placeById`. **This file is not in the spec's survivor list — that is an omission, and it is a real screen dad uses.**
 
@@ -2016,7 +2641,7 @@ git commit -m "feat(app): Library and Survey Detail read the synced tables, keye
 
 ---
 
-### Task 8: Marked, over the polymorphic `mark` table
+### Task 9: Marked, over the polymorphic `mark` table
 
 **Files:**
 - Modify: `ui/marked/MarkedViewModel.kt`, `ui/marked/MarkedScreen.kt`, `ui/marked/MarkColor.kt`
@@ -2037,7 +2662,7 @@ Add `MARKED_CASES`, `MARKED_SCANS`, `MARKED_ENTRIES` beside `MARKED`, each joini
 
 - [ ] **Step 3: Replace the `pdfPath IS NOT NULL` filter**
 
-The old `observeMarked` filtered on `r.pdfPath IS NOT NULL`. There is no such column. The "has a PDF" test leaves SQL and becomes a filesystem stat in Kotlin, over the derived `Documents/LandRecords/…` path — a row whose file is missing is listed without Send/Print rather than dropped, so a marked record never silently vanishes from the export screen.
+The old `observeMarked` filtered on `r.pdfPath IS NOT NULL`. There is no such column, and `record_set.blob_sha` is **not** a drop-in replacement for it: `blob_sha` says a document exists *somewhere in the corpus*, not that its bytes and its projected file are on this device. So the "has a PDF" test leaves SQL and becomes a filesystem stat in Kotlin, over the path derived through `PlaceRow.englishName` — the same derivation Task 7 wrote with and Task 8 reads with, never a fourth one. A row whose file is missing is listed **without** Send/Print rather than dropped, so a marked record never silently vanishes from the export screen; and because the file is a projection, the fix for a missing one is to re-run Backfill, not to re-fetch.
 
 - [ ] **Step 4: Build, test, smoke**
 
@@ -2058,16 +2683,18 @@ git commit -m "feat(app): Marked reads the polymorphic mark table, retiring the 
 
 ---
 
-### Task 9: Demote the fetch engine off the legacy entities
+### Task 10: Demote the fetch engine off the legacy entities
 
-After this task nothing outside `ui/fetch/`, `LegacyMigration`, `MarkBackfill`, `HandoverExport` and `SeedImporter` touches `PropertyEntity` / `SurveyEntity` / `RecordEntity` — which is the precondition for Task 10 being a delete rather than a rewrite.
+After this task nothing outside `ui/fetch/`, `LegacyMigration`, `MarkBackfill`, `HandoverExport` and `SeedImporter` touches `PropertyEntity` / `SurveyEntity` / `RecordEntity` — which is the precondition for Task 11 being a delete rather than a rewrite.
+
+`FetchFiler` is 370 lines and **18 of its lines name one of the three entities** — the first draft of this plan counted the two obvious ones and scoped the task to a signature change. It is not a signature change. `fileAnyRor`, `fileDeeds`, `fileVf712`, `fileIrcms` and `markEmpty` all call `repo.saveFetchedRecord(...)`, and `fileAnyRor` also calls `repo.updateSurveyMeta(...)`; **both of those repository functions are deleted in Task 11 Step 4**, and both write Room entities keyed on a `Long` id that will not exist. `writer.writeRecord(district, taluka, village, …)` needs the **English** place names, which after the cutover come from exactly one place — `PlaceRow.englishName` (Task 6 Step 6). Step 1½ below is where the filing path actually moves, and it is the largest single edit in this task.
 
 **Files:**
 - Modify: `fetch/FetchFiler.kt` (370), `fetch/FetchService.kt` (432), `fetch/Vf712Curation.kt` (125), `data/sync/SyncParents.kt` (121), `data/LandRecordsRepository.kt`
 
 **Interfaces:**
-- Consumes: `LandQueries`, `PlaceResolve`, `SyncRemote.postJob`.
-- Produces: `FetchFiler.resolve(surveyUid): SurveyRow?`, `SyncParents.upsert(context, db, placeId, names, surveys)`, `Vf712Curation.*(surveyUid)`.
+- Consumes: `LandQueries`, `PlaceResolve`, `PlaceRow.englishName`, `SyncDb.stamp`/`SyncDb.merge`, `SyncRemote.postJob`.
+- Produces: `FetchFiler.resolve(surveyUid): SurveyRow?`, `FetchFiler.place(surveyUid): PlaceRow?`, `SyncParents.upsert(context, db, placeId, names, surveys)`, `Vf712Curation.*(surveyUid)`.
 
 - [ ] **Step 1: `FetchFiler.resolve` becomes one query**
 
@@ -2084,21 +2711,88 @@ Today `resolve` (`:40-57`) scans **every** property, derives each place_id, and 
 
 `placeIdFor(property)` goes; the place id is `surveyUid.substringBeforeLast('/')`. `ensureParents` takes the place id and the six names instead of the two entities.
 
-- [ ] **Step 2: `SyncParents.upsert` off the entities**
+- [ ] **Step 2: Move the filing path onto `SyncDb`, not the repository**
+
+This is the step the first draft missed, and skipping it makes Task 11 impossible: `repo.saveFetchedRecord` and `repo.updateSurveyMeta` are deleted there, and `FetchFiler` calls them six times.
+
+Both are doing the same job twice already. `fileAnyRor` writes the Room `RecordEntity` through `saveFetchedRecord` **and** the synced `record_set` row through `SyncDb.merge` (`FetchFiler.kt:110-125`), two rows for one fact. Deleting the Room half is therefore not a rewrite; it is deleting the duplicate. What genuinely has to be *added* is the survey-metadata write, which today only exists as Room.
+
+`FetchFiler` gains a place lookup beside `resolve`, because `writeRecord` needs the English folder names and nothing may derive them a second way:
+
+```kotlin
+    /** The place row behind a survey uid. Its English names are the folder names — see
+     *  PlaceRow.englishName, the ONE answer (Task 6 Step 6). Never re-derive a folder name here. */
+    suspend fun place(surveyUid: String): PlaceRow? =
+        repo.placeById(surveyUid.substringBeforeLast('/'))
+```
+
+Then, per call site:
+
+- **`saveFetchedRecord(survey.id, type, docCount, pdfPath, sourcePath)` → nothing.** The `record_set` write that follows it already carries `doc_count`; `pdfPath`/`sourcePath`/`fetchedAt` are LOCAL facts that deliberately have no synced column (two machines' identical records must not differ), and the file is found by deriving its path, exactly as Task 8 Step 5 does. **Except** — the `record_set` merge must now also carry `blob_sha`, which the old code had nowhere to put:
+
+```kotlin
+                    mapOf(
+                        "uid" to Identity.recordSetUid(surveyUid, recordType.name),
+                        "survey_uid" to surveyUid,
+                        "record_type" to recordType.name,
+                        "doc_count" to 1L,
+                        "as_of" to null,
+                        // The captured page, content-addressed. This is the column added on
+                        // 2026-08-23: without it the bytes sync and the pointer does not, and a
+                        // restore on another device downloads a document it cannot identify.
+                        // Store the RAW HTML's sha, matching land.mjs:918 — not the PDF's. The
+                        // PDF is a render; the page is the record.
+                        "blob_sha" to BlobStore.put(context, capture.rawHtml.toByteArray(Charsets.UTF_8)),
+                    ),
+```
+
+  and the same for `fileDeeds` (`blob_sha` = the same page sha when `deeds.isNotEmpty()`, null otherwise), `fileVf712` and `fileIrcms` (null — their documents hang off `vf_scan` / `ircms_order`).
+
+- **`updateSurveyMeta(surveyId, area, assessment, tenure, landUse, asOf)` → a `survey` row merge.** This one is a real move, not a deletion, and it must go through the read-modify-overlay shape or it silently loses: a bare overlay that omits `place_id`/`token`/`survey_no` would write nulls over them.
+
+```kotlin
+    /**
+     * Header metadata (area / આકાર / tenure / land use) onto the synced survey row.
+     *
+     * Read-modify-overlay, then stamp, then merge — the Global Constraint. A bare UPDATE would
+     * leave content_hash stale and updated_at unmoved, so the row would read as UNCHANGED to
+     * MergeEngine and either never propagate or lose to R2 on the next merge. Blank strings are
+     * dropped rather than written: org.json's optString returns "" for a missing key, and ""
+     * is not the same statement as "we did not read one" — CLAUDE.md's unknown-stays-unknown.
+     */
+    private suspend fun updateSurveyMeta(surveyUid: String, o: org.json.JSONObject) {
+        val existing = SyncDb.rowsByUid(db, "survey", listOf(surveyUid))[surveyUid] ?: return
+        val patch = HashMap<String, Any?>(existing)
+        for ((col, key) in listOf(
+            "area" to "area", "assessment" to "assessment",
+            "tenure" to "tenure", "land_use" to "landUse", "as_of" to "asOf",
+        )) {
+            o.optString(key).takeIf { it.isNotBlank() }?.let { patch[col] = it }
+        }
+        patch.remove("content_hash"); patch.remove("updated_at")
+        SyncDb.merge(db, "survey", listOf(SyncDb.stamp(db, "survey", patch, origin = "app")))
+    }
+```
+
+- **`markEmpty` (`:346-355`)** loses its `saveFetchedRecord(survey.id, type, docCount = 0, …)` line and keeps only its `record_set` merge with `doc_count = 0` — which is the row that means "checked, none found" and is exactly what stops the completeness gate re-queueing a deed-less survey for ever.
+
+- **`writer.writeRecord(district = property.district, …)`** becomes `writeRecord(district = place.englishName(context, Level.DISTRICT), …)`, and the same three names are threaded into `fileDeeds` / `fileEntries` / `fileVf712` / `fileIrcms`, which pass them straight to the four per-item stores. **The projection (Task 7) writes into these same folders**, so a disagreement here does not break a build — it makes a fetch file a document into a folder the restore will never look in.
+
+- [ ] **Step 3: `SyncParents.upsert` off the entities**
 
 `placeRow` / `placeNameRows` / `surveyRow` / `aliasRows` (`:29-80`) are already entity-free. Only `upsert()` (`:85-114`) is not — re-signature it to `(context, db, placeId, names: PlaceNames6, surveys: List<SurveyRow>)` and have `FetchFiler` supply them.
 
-- [ ] **Step 3: `FetchService` cascade inputs from `place_name`**
+- [ ] **Step 4: `FetchService` cascade inputs from `place_name`**
 
 `:260-262` feeds the AnyRoR cascade from `property.districtGu.ifBlank { property.district }`. Those come from `LandQueries.PLACES` now — `districtGu ?: districtEn`. The driver needs whatever string the site's dropdown carries, which is the Gujarati one, so **prefer `gu` and fall back to `en`** here (the opposite of the folder-name preference).
 
 `filer.resolve` returns one row instead of a pair, so the pair threaded through `:194-296` becomes a single `SurveyRow` plus the place id.
 
-- [ ] **Step 4: `Vf712Curation` takes uids**
+- [ ] **Step 5: `Vf712Curation` takes uids**
 
 `:58-59` and `:89-90` take a `SurveyEntity` + `PropertyEntity` purely to re-derive the survey uid. Take the uid.
 
-- [ ] **Step 5: The repository's queue path**
+- [ ] **Step 6: The repository's queue path**
 
 `queueAutoFetch` keeps `FetchQueue.enqueue(context, surveyUid, types)` and gains the announcement half of spec §1:
 
@@ -2109,16 +2803,39 @@ Today `resolve` (`:40-57`) scans **every** property, derives each place_id, and 
         appContext?.let { scope.launch { SyncRemote.postJob(surveyUid) } }
 ```
 
-- [ ] **Step 6: Prove nothing retained still touches the trio**
+- [ ] **Step 7: Prove nothing retained still touches the trio**
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android/app/src/main/java/com/landrecords/app
-grep -rln "PropertyEntity\|SurveyEntity\|RecordEntity" --include='*.kt' .
+grep -rln "PropertyEntity\|SurveyEntity\|RecordEntity" --include='*.kt' . | sort
 ```
 
-Expected exactly: `data/db/Entities.kt`, `data/db/Daos.kt`, `data/LandRecordsRepository.kt`, `data/sync/LegacyMigration.kt`, `data/sync/MarkBackfill.kt`, `data/storage/HandoverExport.kt`, `data/storage/SeedImporter.kt`, `fetch/FetchBackfill.kt`, and the files under `ui/fetch/`. Anything else in that list is a file Task 10 will break.
+The first draft of this plan listed files that do **not** appear in that grep (`MarkBackfill.kt`, `HandoverExport.kt`, `SeedImporter.kt`, `FetchBackfill.kt` — all four exist, none of them names the trio) and omitted two that do. Measured on the tree as it stands **before** this task, the real set is sixteen files:
 
-- [ ] **Step 7: Build, test, commit**
+```
+data/db/AppDatabase.kt
+data/db/Daos.kt
+data/db/Entities.kt
+data/LandRecordsRepository.kt
+data/sync/LegacyMigration.kt
+data/sync/SyncParents.kt
+data/sync/SyncSchema.kt          ← a COMMENT (line 57, the blob_sha rationale), not code
+fetch/FetchFiler.kt
+fetch/FetchService.kt
+fetch/Vf712Curation.kt
+ui/fetch/FetchStatusScreen.kt
+ui/fetch/VfScansScreen.kt
+ui/library/LibraryViewModel.kt
+ui/marked/MarkColor.kt
+ui/survey/SurveyDetailScreen.kt
+ui/survey/SurveyDetailViewModel.kt
+```
+
+**After** this task the expected set is what remains: `data/db/{AppDatabase,Daos,Entities}.kt`, `data/LandRecordsRepository.kt`, `data/sync/LegacyMigration.kt`, `data/sync/SyncSchema.kt` (the comment), and the two files under `ui/fetch/` — all of which Task 11 deletes or rewrites. `data/sync/SyncParents.kt`, `fetch/{FetchFiler,FetchService,Vf712Curation}.kt` are cleared by Steps 2-5 of this task; `ui/library/LibraryViewModel.kt`, `ui/marked/MarkColor.kt` and `ui/survey/{SurveyDetailScreen,SurveyDetailViewModel}.kt` were cleared by Tasks 8 and 9. **Anything else still in the list is a file Task 11 will break**, and finding it here is the point of the step.
+
+`SyncSchema.kt`'s hit is prose explaining why `record_set.blob_sha` exists. Leave it: it is the reason the column is there, and it will outlive the class it names.
+
+- [ ] **Step 8: Build, test, commit**
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest; and ./gradlew :app:assembleDebug
@@ -2129,7 +2846,7 @@ git commit -m "refactor(app): the fetch engine works in survey_uids, not Room en
 
 ---
 
-### Task 10: The deletion, and the schema collapse
+### Task 11: The deletion, and the schema collapse
 
 Everything before this was preparation. This task is mostly `git rm`, plus the one rewrite that cannot be avoided.
 
@@ -2271,11 +2988,13 @@ The constructor keeps `(db: AppDatabase, appContext: Context?)` — `sql` is sti
 
 - [ ] **Step 5: Strip the nav graph**
 
-Remove the 12 `ui.fetch.*` imports (`:16-27`), the route constants `FETCH`, `REGEN`, `OLD_LINKS`, `FETCH_STATUS`, `ANYROR_ADD`, `IRCMS_BATCH`, `IRCMS_CASES`, `VF_SCANS`, `ENTRIES`, `DEEDS`, their builders (`:58-73`) and their ten `composable` blocks (`:124-237`).
+`FETCH`, `REGEN` and `ANYROR_ADD` are **already gone** — Task 8 Step 6 removed them, their builders and their imports, because `Routes.survey` changing to a uid was a compile error in the `FETCH` block. What is left here is the read-only remainder: the route constants `OLD_LINKS`, `FETCH_STATUS`, `IRCMS_BATCH`, `IRCMS_CASES`, `VF_SCANS`, `ENTRIES`, `DEEDS`, their builders, their `composable` blocks, and the seven `ui.fetch.*` imports that pin them.
 
 Survivors: `LIBRARY`, `SURVEY`, `ADD`, `SITE`, `SETTINGS`, `MARKED`, `MAPS`.
 
 **Decide the five offline viewers explicitly, in writing, before running this step.** `IrcmsCasesScreen` (571), `VfScansScreen` (570), `EntriesScreen` (391), `DeedsScreen` (241) and `OldSurveyLinksScreen` (263) touch no network — they are *readers*. Deleting them strands Survey Detail's Cases/Scans/Entries/Deeds pills, removes the only UI that can mark an individual case/scan/entry, and removes the only UI for §2 old-survey curation — data this repo documents as *"the only data in the system that cannot be recovered by re-fetching."* If dad is meant to keep seeing per-case lists, these five must be **moved** to `ui/records/` and re-keyed on uids, not deleted. The spec's line count assumes deletion; the spec does not weigh this.
+
+The decision got heavier, not lighter, once Task 7 landed: **the projection now rebuilds `cases.json` / `vf712.json` / `entries.json` / `deeds.json` on every restore**, so after a backfill those four manifests are populated and correct. Deleting the screens that read them means writing data nothing can display. Note also that `VfScansScreen.kt` is one of the two `ui/fetch/` files still naming a legacy entity (Task 10 Step 7's list) — moving it means re-keying it on uids as part of the move, not after.
 
 - [ ] **Step 6: Strip Settings and the orphaned strings**
 
@@ -2301,7 +3020,27 @@ grep -rn "ui.fetch\|LegacyMigration\|PropertyEntity\|SurveyEntity\|RecordEntity\
 
 Expected: no output.
 
-- [ ] **Step 8: Check the retained-but-demoted set is still whole**
+- [ ] **Step 8: Unwire the deleted classes from the two entry points — SAME COMMIT**
+
+**Steps 3-4 leave the build broken and this is the step that closes it.** `LegacyMigration` and `SeedImporter` are deleted in Step 3; `seedIfEmpty`, `stripPlaceCodeSuffixes`, `migrateCrossScriptPlaces`, `mergeDuplicateProperties` and `repairClobberedIntegratedRecords` are deleted in Step 4. Their callers are:
+
+- `MainActivity.kt:48,49` — `LegacyMigration.backup(app)` / `LegacyMigration.run(app)`
+- `MainActivity.kt:61` — `app.repository.repairClobberedIntegratedRecords()`
+- `LandRecordsApp.kt:42,44,46,49,50` — `repository.seedIfEmpty()`, `SeedImporter.run(…)`, `stripPlaceCodeSuffixes()`, `migrateCrossScriptPlaces(…)`, `mergeDuplicateProperties()`
+
+Six unresolved references. The first draft of this plan left this edit in the *following* task, which meant Steps 9-10 below ran `assembleDebug` and `testDebugUnitTest` and expected green against a tree that could not compile. It belongs here, in the same commit as the deletions, because a deletion and the unwiring of its callers are one change.
+
+`MainActivity.resumeFetchQueue()` (`:39-73`) loses block 1 (`LegacyMigration.backup/run` behind the `migration/v1_done` prefs flag) and block 2 (`repairClobberedIntegratedRecords` behind `migration/record_repair_v1`). **Only block 3 survives** — resume the durable queue — and it must still start from the *activity*, not from `Application.onCreate`: a foreground service may only be started while the app is itself foreground on Android 12+, and `onCreate` races the activity coming up. That race was lost intermittently in the past and left a queue full of pending work idle until the user re-triggered it by hand. Do not "simplify" it by moving the call.
+
+`LandRecordsApp.onCreate` (`:41-54`) loses all five calls in the `appScope.launch { }`. **Keep** `AppLog.start`, the crash-handler chaining, and `PDFBoxResourceLoader.init(applicationContext)` — the last is required before any `PdfMerge`, `PdfMerge` is retained (spec §3), and Task 7's projection merges VF-7/12 scans and iRCMS orders on the restore path. Deleting it turns every merge into a null return with a warning in the log.
+
+The `appScope.launch { }` block is then empty; delete the block, not just its contents.
+
+Per spec §7 step 5: **on a clean install, nothing but the Settings → Backfill tap writes data.**
+
+Delete the two now-dead prefs keys' write sites with them (`migration/v1_done`, `migration/record_repair_v1`); the prefs file itself is left alone — a stale boolean nobody reads is harmless, and an uninstall takes it anyway.
+
+- [ ] **Step 9: Check the retained-but-demoted set is still whole**
 
 `web/` loses no file: `PrintPdf.kt` looks orphaned by a grep of screens but is reached through `WebViewCapture.kt:43` (`renderPdf`) — **do not delete it**. `web/PdfMerge.kt` is retained per spec §3 and is still reachable from a live screen (`ui/survey/SurveyDetailScreen.kt:39,95`) as well as `Exporter.kt` and `FetchFiler`. `captcha/CaptchaCnn.kt` keeps its caller in `fetch/AnyRorDriver.kt:90,128`. `Vf712Curation.decide()` now has no caller — leave the function (it is the curation write path a restored `ui/records/` screen would use) but note it.
 
@@ -2309,16 +3048,16 @@ Expected: no output.
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:assembleDebug
 ```
 
-- [ ] **Step 9: Run everything, including the instrumented captcha test**
+- [ ] **Step 10: Run everything, including the instrumented captcha test**
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest
 cd ~/Desktop/projects/irmsc; and npm run verify
 ```
 
-Expected: the five surviving JVM tests plus this plan's new ones all pass (`HandoverExportTest` is gone with its subject); `probe-tokenizer` prints **0 fused**.
+Expected: the five surviving pre-existing JVM tests (`IdentityVectorsTest`, `CascadeMatchTest`, `MergeEngineVectorsTest`, `OldSurveyMatcherTest`, `FetchPacerTest`) plus this plan's five new classes — `SyncRemoteParseTest`, `BackfillPlanTest`, `PlaceResolveOrderTest`, `IrcmsCaseListTest`, `LandQueriesTest`, `ProjectionPlanTest` — all pass. `HandoverExportTest` is gone with its subject. `probe-tokenizer` prints **0 fused**.
 
-- [ ] **Step 10: Commit**
+- [ ] **Step 11: Commit**
 
 ```fish
 cd ~/Desktop/projects/irmsc
@@ -2328,23 +3067,16 @@ git commit -m "feat(app)!: one schema — delete ui/fetch, the legacy trio and t
 
 ---
 
-### Task 11: First launch, the repo's own rules, and the release
+### Task 12: First launch, the repo's own rules, and the release
+
+`LandRecordsApp.kt` and `MainActivity.kt` were already unwired in Task 11 Step 8 — a deletion and the unwiring of its callers are one commit, not two, and splitting them left Task 11 ending red.
 
 **Files:**
-- Modify: `apps/android/app/src/main/java/com/landrecords/app/LandRecordsApp.kt`, `MainActivity.kt`
 - Modify: `/home/kirtan/Desktop/projects/irmsc/CLAUDE.md`
 - Modify: `apps/android/app/src/main/java/com/landrecords/app/web/AnyRorFetch.kt`, `fetch/AnyRorDriver.kt`, `packages/captcha/README.md`
 - Modify: `apps/android/app/build.gradle.kts` (version)
 
-- [ ] **Step 1: First launch is a pure download**
-
-`MainActivity.resumeFetchQueue()` (`:39-73`) loses block 1 (`LegacyMigration.backup/run` behind `migration/v1_done`) and block 2 (`repairClobberedIntegratedRecords` behind `migration/record_repair_v1`). Only block 3 survives — resume the durable queue, which must still start from the *activity* because a foreground service may only be started while the app is foreground on Android 12+.
-
-`LandRecordsApp.onCreate` (`:41-54`) loses all five calls in the `appScope.launch { }`: `seedIfEmpty`, `SeedImporter.run`, `stripPlaceCodeSuffixes`, `migrateCrossScriptPlaces`, `mergeDuplicateProperties`. **Keep** `AppLog.start`, the crash-handler chaining, and `PDFBoxResourceLoader.init` — the last is required before any `PdfMerge`, and PdfMerge is retained (spec §3).
-
-Per spec §7 step 5: nothing but the Settings → Backfill tap should write data on a clean install.
-
-- [ ] **Step 2: Make CLAUDE.md true again**
+- [ ] **Step 1: Make CLAUDE.md true again**
 
 The CAPTCHA bullet (lines 21-30) currently ends: *"After 2 rejections, fall back to the human spotlight: pre-fill and lock the cascade fields, dim the rest of the page, spotlight only the code box and Get Record Detail."* That became false the moment `ui/fetch/FetchScreen.kt` and `IrcmsFetchScreen.kt` were deleted. Replace those three lines with:
 
@@ -2364,10 +3096,19 @@ Add, under "One database everywhere":
   walks `GET /land/manifest` from `seq 0` through `packages/sync`'s Worker, presigns each object,
   and feeds batches to `SyncDb.importBundle` (`fromScraper = false` — `true` rejects every `mark`
   row) and blobs to `BlobStore.putFile` (never `ingest`, which would write a competing `blob` row).
-  The cursor is persisted after each object, so a killed restore resumes.
+  The cursor is persisted after each object, so a killed restore resumes. It then runs
+  `data/restore/Projection.kt`, which rebuilds `Documents/LandRecords/…` and the four per-item
+  JSON stores from `record_set.blob_sha` / `vf_scan.blob_sha` / `entry.blob_sha` /
+  `ircms_order.blob_sha` — **rows and bytes alone give a library that browses and does not open.**
+  Entry scans are IMAGES on the wire and go through `EntriesDownloader.imagesToPdf`; hard-linking
+  one to `entry_N.pdf` writes a JPEG with a lying extension.
+- **Two devices are converged when they hold the same DOCUMENTS, never when a hash matches.**
+  `land.mjs:1275` `surveysWithGaps` is the gate on the laptop and `Projection.completeness` is
+  the same rule in Kotlin: a record type counts as held only if this device holds the bytes it
+  points at. Never accept a restore on a `SyncDb.fingerprint` comparison or a row-count diff.
 ```
 
-- [ ] **Step 3: Fix the same claim where it is embedded in code**
+- [ ] **Step 2: Fix the same claim where it is embedded in code**
 
 ```fish
 cd ~/Desktop/projects/irmsc
@@ -2376,36 +3117,72 @@ grep -rn "spotlight" --include='*.kt' --include='*.md' apps/android/app/src pack
 
 Expected hits to fix: `web/AnyRorFetch.kt:11` ("the human spotlight is the fallback after 2 rejections") and `fetch/AnyRorDriver.kt:28`. Check `packages/captcha/README.md` for the same sentence and correct it there too.
 
-- [ ] **Step 4: Bump the version**
+- [ ] **Step 3: Bump the version**
 
 In `apps/android/app/build.gradle.kts`: `versionCode = 28`, `versionName = "0.15.0"`. CLAUDE.md requires this **before** running the release script.
 
-- [ ] **Step 5: Full green**
+- [ ] **Step 4: Full green**
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest; and ./gradlew :app:assembleDebug
 cd ~/Desktop/projects/irmsc; and npm run verify
 ```
 
-- [ ] **Step 6: Rehearse the real cutover on the tablet**
+- [ ] **Step 5: Rehearse the real cutover on the tablet**
 
-This is the user's flow, end to end, in order — and it is the only test that matters:
+This is the user's flow, end to end, in order — and it is the only test that matters. **The tablet is the rehearsal; dad's device is the performance.** Do not run step 2 on dad's phone until the tablet has been through the whole list green.
 
 ```fish
-# 1. the laptop pushes a complete snapshot (Plan 2)
-cd ~/Desktop/projects/irmsc; and node packages/sync/land.mjs status
-# 2. UNINSTALL — the point of no return. Nothing on the device is migrated.
+# 1. the laptop fetches FRESH, so the corpus is complete before anything is thrown away,
+#    then pushes it. Completeness — not a hash — is the gate.
+cd ~/Desktop/projects/irmsc; and node packages/sync/land.mjs fetch
+cd ~/Desktop/projects/irmsc; and node packages/sync/land.mjs push
+cd ~/Desktop/projects/irmsc; and node packages/sync/land.mjs status   # record the survey/type table
+# 2. UNINSTALL — the point of no return. Nothing on the device is migrated; everything
+#    the device holds and R2 does not is gone at this line. Step 1 is what makes that safe.
 adb uninstall com.landrecords.app
 # 3. install the clean app
 cd apps/android; and adb install app/build/outputs/apk/debug/app-debug.apk
-# 4. open it: the Library must be EMPTY. A seeded row here means seedIfEmpty survived.
+# 4. open it: the Library must be EMPTY. A seeded row here means seedIfEmpty survived
+#    Task 11 Step 4, and a fabricated row stamped origin='app' can BEAT the authoritative
+#    R2 row on the next merge — stop and fix that before tapping anything.
 # 5. Settings → Backfill data. Watch it.
 adb logcat -c; and adb logcat -s LR
 ```
 
-Then verify: village cards, parcel tiles, stamp strips, a PDF opening from Survey Detail, and a colour mark that survives a force-stop. Tap Backfill a second time — it must report all-NOOP.
+Then verify, in this order:
 
-- [ ] **Step 7: Release**
+1. **Completeness matches.** The `projection:` log line's `complete` count equals the number of surveys `land.mjs status` reported complete, and `missingBytes` is `0`. This is the acceptance test — **not** a fingerprint comparison and not a row-count diff.
+2. Village cards, parcel tiles and stamp strips render, and the stamps match the record types the laptop holds.
+3. **A PDF opens from Survey Detail** — Integrated first (that is the re-rendered HTML path), then a VF-7/12 (the merge path), then an entry from the Entries list (the image-wrapping path, the one most likely to be silently wrong).
+4. The Cases / Scans / Entries / Deeds lists render from the restored JSON manifests.
+5. A colour mark set now survives a force-stop (`adb shell am force-stop com.landrecords.app`, reopen). **Marks are not migrated** — dad re-marks after the cutover, by decision — so this is testing that new marks persist, not that old ones came back.
+6. Long-press Backfill → replay from zero: every row action `NOOP`, `blobsDownloaded` 0.
+
+Only then repeat the whole list on dad's device.
+
+- [ ] **Step 6: Release**
+
+> **STOP. This release silently wipes every existing install that takes it.**
+>
+> `AppDatabase` now opens with `Callback(1)` over a `land_records.db` sitting at Room
+> `user_version = 3`, so `onDowngrade` fires and `rebuild(db)` drops every table. That is
+> correct and intended for the uninstall-first flow — but the in-app updater
+> (`web/Updater.kt`, pointed at `kirtan05/land-records-releases/update.json`) offers this build
+> to **every** install, including dad's. He would tap "update", lose everything, and never have
+> been told to export first. That is the plan's own point of no return, reached by accident.
+>
+> Do ONE of these before publishing, and record which:
+>
+> 1. **Do not publish to the update channel at all.** Build the APK, install it by hand on the
+>    tablet after a deliberate uninstall, rehearse the restore, and only publish once dad's own
+>    handover export is in R2 and he has been told to uninstall first. This is the safe default.
+> 2. **Open at version 4 instead of 1** and let `onUpgrade` no-op: the synced tables already
+>    exist and `createTables` widens them, so an in-place update keeps its rows and Backfill
+>    merges on top. The legacy trio is then dropped by an explicit `DROP TABLE IF EXISTS` rather
+>    than by a downgrade rebuild.
+>
+> Do not run the release script until this is decided.
 
 ```fish
 cd ~/Desktop/projects/irmsc
@@ -2420,7 +3197,7 @@ tools/release/release.sh "one schema; restore from R2"
 
 Verify with `gh api`, never through `raw.githubusercontent.com` or `releases/latest/download` — both are CDN-cached and serve the previous release for minutes.
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 7: Commit**
 
 ```fish
 cd ~/Desktop/projects/irmsc
@@ -2433,13 +3210,16 @@ git commit -m "chore(app): clean first launch, and make the repo's captcha and d
 ## What this plan does NOT cover
 
 - **Unpinning the toolchain.** Spec §4.2 raises it as a *possible* payoff of removing every `@Entity`/`@Dao` and explicitly says not to attempt it in the same change. Room stays declared; Kotlin stays at 2.3.21. Evaluate separately, with a working build to fall back to.
-- **The five offline viewers.** Task 10 Step 5 forces the decision — delete or move to `ui/records/` — but does not make it. Whichever way it goes, §2 old-survey curation is the one thing in this system that cannot be recovered by re-fetching, and it currently has exactly one UI.
+- **The five offline viewers.** Task 11 Step 5 forces the decision — delete or move to `ui/records/` — but does not make it. Whichever way it goes, §2 old-survey curation is the one thing in this system that cannot be recovered by re-fetching, and it currently has exactly one UI.
 - **Blob eviction.** ~410 MB syncs today and grows; nothing here evicts. Spec §9 defers it deliberately, and the fix is bounded because blobs are content-addressed and re-downloadable at zero egress.
 - **The laptop watcher** (`packages/sync/watchd.mjs`) — Plan 2.
+- **Migrating marks and `survey_link` across the uninstall.** Decided, not deferred: dad re-marks, and §2 old-survey curation restarts from whatever the laptop's corpus already carries. Both remain user-authored and their write paths are untouched — this is a scope decision about the migration, never a licence for a scraper to write them.
+- **Per-case iRCMS detail prints.** `ircms_case` has no `blob_sha` — only `ircms_order` does — so a restored case has its metadata and its order scan and no detail print. Task 7 leaves `detailFile` empty and the Cases screen hides the pill rather than inventing a filename. Adding an `ircms_case.blob_sha` is a schema change to both mirrors plus a vector, and it belongs in its own plan.
+- **`deed` rows orphaned by a survey delete.** Tombstoning every `deed_link` can leave a `deed` with no live link. Counting a deed's remaining links is a query per deed and a shared deed is the common case, so the row is left; it is invisible because Deeds is read through `deed_link`.
 
 ## Verification
 
-After Task 11, all of these must hold:
+After Task 12, all of these must hold:
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest   # every JVM test green
@@ -2452,9 +3232,68 @@ and by inspection:
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android/app/src/main/java/com/landrecords/app
-grep -rn "ui.fetch\|PropertyEntity\|SurveyEntity\|RecordEntity\|LegacyMigration" --include='*.kt' .   # no output
+grep -rn "ui.fetch\|PropertyEntity\|SurveyEntity\|RecordEntity\|LegacyMigration" --include='*.kt' .   # only SyncSchema.kt:57, a comment
 grep -rn "androidx.room" --include='*.kt' .                                                            # no output
 grep -rn "\.deleted" --include='*.kt' data/LandQueries.kt | wc -l                                      # one per joined table
+grep -rn "BlobStore.ingest" --include='*.kt' data/restore/ sync/                                       # no output — projection moves BYTES, never rows
 ```
 
-The identity check matters most: **this plan must not change identity behaviour at all.** `SyncSchema.kt` and `packages/core/sync-schema.mjs` are still identical, `tools/identity/vectors.json` is unchanged, and `probe-tokenizer` still prints **0 fused**. If any of those moved, something in the collapse reached into the merge layer, and that is a data-corruption bug, not a refactor.
+and the two schema mirrors, which this plan touched (`record_set.blob_sha`) and must have left identical:
+
+```fish
+cd ~/Desktop/projects/irmsc
+node tools/identity/test.mjs; and node tools/identity/test-sync.mjs
+# Print the JS side's tables and columns, in order, and read it against SyncSchema.kt's
+# CONTENT_COLS. 16 tables, same order, same columns — record_set must end in blob_sha.
+node -e "import('./packages/core/sync-schema.mjs').then(m => { for (const [t, c] of Object.entries(m.CONTENT_COLS)) console.log(t, '::', c.join(', ')) })"
+grep -n 'record_set\|blob_sha' apps/android/app/src/main/java/com/landrecords/app/data/sync/SyncSchema.kt
+```
+
+and on the device, the thing the whole plan is for:
+
+```fish
+adb shell 'find /sdcard/Documents/LandRecords -name "*.pdf" | wc -l'   # > 0, and matches the laptop's held count
+adb logcat -d -s LR | grep 'projection:'                              # missingBytes=0
+```
+
+**The acceptance signal is completeness, not equality.** Every survey `node packages/sync/land.mjs status` reports complete on the laptop is complete on the device, with the same record types. Do **not** compare `SyncDb.fingerprint(db)` with the laptop's and do not diff row counts: the two machines legitimately hold rows the other never will, and a mismatch there would send you chasing a merge bug that is not there.
+
+The identity check matters most: **this plan must not change identity behaviour at all.** `SyncSchema.kt` and `packages/core/sync-schema.mjs` are still identical — 16 tables, column for column, including `record_set.blob_sha` — `tools/identity/vectors.json` still matches both, and `probe-tokenizer` still prints **0 fused**. If any of those moved, something in the collapse reached into the merge layer, and that is a data-corruption bug, not a refactor.
+
+---
+
+## Corrections still to apply (from the second adversarial pass)
+
+The two safety-critical ones are already inlined above: the release gate in Task 12 Step 6, and
+the projection write path in Task 7 Step 3. These remain. Each was verified against the real
+source by a reviewer; apply them as you reach the step.
+
+| # | Where | What is wrong | Fix |
+|---|---|---|---|
+| 2 | Task 6 Step 6 | `PlaceRow.englishName` does not compile — `GeoItem` and `TalukaItem` are unrelated classes, so the `when` unifies to `Any?` and `hit?.en` is unresolved. | Return the name from inside each branch (`?.en`), not the item. |
+| 3 | Task 11 | **The Add-a-village write path is never addressed.** `ui/property/AddPropertyViewModel.kt:24` calls `repo.addPropertyDetailed(...)` → `PropertyEntity`/`SurveyEntity`/`propertyDao()`/`surveyDao()`/`placeKey`/`tokenOf`, returning a `Long` id. Step 3 deletes the entities, Step 4 deletes `placeKey`/`tokenOf`, but `addPropertyDetailed` is not in the deletion list and route `ADD` is in the survivor list. It escapes Task 10 Step 7's grep because the file names no entity, only the repository. | Its own step: port to `PlaceResolve.placeIdOf` + `SyncParents.upsert` + `SyncDb.stamp/merge`, and re-key `onSaved` off `Long`. |
+| 4 | Task 10 | Build stays red: `FetchFiler.markEmpty` still calls `repo.heldDocCount(survey.id, type)` (`FetchFiler.kt:350`), and after Step 1 `survey` is a `SurveyRow` with no `.id`. The guard is load-bearing ("never let a transient empty erase a held record"). | Convert, do not drop: `repo.recordSetFor(surveyUid, type)?.docCount ?: 0 > 0`, already added in Task 6 Step 7. |
+| 5 | Task 10 Step 6 | Snippet uses `scope.launch`; `LandRecordsRepository` has no `CoroutineScope`, and `queueAutoFetch` is already `suspend`. | `runCatching { SyncRemote.postJob(surveyUid) }`. |
+| 6 | Verification | The schema-diff command reads `m.CONTENT_COLS`, which is module-local. | `node -e "import('./packages/core/sync-schema.mjs').then(m=>{for(const t of m.SYNC_TABLES)console.log(t,'::',m.syncedCols(t).join(', '))})"` |
+| 7 | `LandQueriesTest` | The comment claims `place_name.source` diverges (`anyror:` vs `legacy:`). It does not — both writers emit `legacy:<level>` (`land.mjs:177`, `SyncParents.kt:54`), and every row in the live DB confirms it. | Fix the comment, or the assertion misleads the next reader. |
+| 9 | Task 10 Step 4 | Covers only the AnyRoR cascade's Gujarati names. `FetchService.kt:286-289` feeds `IrcmsDriver.fetch` the **English** names, which must come from `PlaceRow.englishName` after the cutover. | Add the iRCMS call site. |
+| 10 | Task 7 | `Projection.renderHtmlToPdf`'s comment says the host is "created once per call and reused"; it is created and destroyed per survey inside the loop. Fine for 15 surveys, not for dad's corpus. | Hoist the host out of the loop, or drop the claim. |
+| 11 | Task 4 Step 5 | "Nothing else" is off by one: the bare-name grep also hits `data/db/AppDatabase.kt:40`, a KDoc link in `MIGRATION_2_3`. | Restate the expectation. |
+| 12 | Task 9 Step 1 | Does not say whether `MARKED_CASES`/`MARKED_SCANS`/`MARKED_ENTRIES` join `LandQueries.ALL`, which is the input to `everyQueryFiltersTombstones`. | Say which. In, they must satisfy the tombstone rule; out, they are untested. |
+| 13 | Task 7 | `VfScansStore.ScanEntry.index` is documented 1-based; `projectVf712` passes the 0-based `forEachIndexed` index. | Cosmetic, but visible in the Scans list. |
+| 14 | — | Citation drift: `org.json` is `build.gradle.kts:120` not `:118`; `LegacyMigration.resolveCodes` is `:323` not `:316`, `resolveCodesBoth` `:365` not `:368`; `FetchService` cascade lines are `:259-261` not `:260-262`; Task 11 Step 10 says "five new classes" and lists six. | Correct the references. |
+
+### Measured against the real corpus — assumptions the plan can bank
+
+Run read-only against `land.db` after the tablet corpus was fetched and pushed:
+
+- **All 3 places carry `script='en'` names** (Bharoda, Sundalpura, Valetva) and all sit in
+  districts 15 and 16, inside the shipped catalogues. `englishName` therefore returns its first
+  branch for the entire corpus — **the plan's declared highest-risk unknown is resolved, with
+  zero Gujarati-folder divergence.**
+- `entry.detail` is exactly `{"pages":[<sha>]}`; `entry_type` ∈ {`old`, `computerised`}, so
+  `red = type == "old"` is correct.
+- 174 blobs are `image/png`, so `needsPdfWrap` is genuinely load-bearing.
+- All 15 `DEEDS` rows are `doc_count = 0, blob_sha = NULL` — the "checked, none found" branch is
+  the one that actually runs.
+- All 15 `INTEGRATED` rows carry a `blob_sha`.
