@@ -119,3 +119,12 @@ apps/android/app/build/
 apps/land-worker/worker-configuration.d.ts
 # Worker local dev secrets (also what `wrangler types` reads to type Env).
 **/.dev.vars
+
+# ===== packages/sync/land.mjs local state (dad's actual land records — NEVER commit) =====
+# The one database, its content-addressed blob store, and the lamport/watermark counter.
+# All of it is re-fetchable and lives in R2; none of it belongs in a shared repo.
+land.db
+land.db-wal
+land.db-shm
+blobs/
+.land-state.json

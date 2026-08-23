@@ -52,7 +52,10 @@ object SyncSchema {
         "survey_link" to listOf("current_survey_uid", "old_token", "state", "source"),
 
         // ---- §1.3 everything below survey ---------------------------------
-        "record_set" to listOf("survey_uid", "record_type", "doc_count", "as_of"),
+        // blob_sha points at the captured page this record set was parsed from. Without it a
+        // restore downloads the bytes and cannot tell what they are: the app keeps the path in
+        // RecordEntity.pdfPath, which is local and never synced, so the pointer was being lost.
+        "record_set" to listOf("survey_uid", "record_type", "doc_count", "as_of", "blob_sha"),
         "ircms_case" to listOf(
             "survey_uid", "data_id", "case_no", "case_status", "office", "dtv", "parties", "survno",
             "disposal_date", "disposal_type", "no_appellant", "court_no",

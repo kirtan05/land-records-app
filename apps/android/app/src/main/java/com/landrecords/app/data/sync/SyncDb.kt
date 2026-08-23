@@ -34,10 +34,24 @@ object SyncDb {
     /** Idempotent — safe to call on every open and from a migration. */
     fun createTables(db: SupportSQLiteDatabase) {
         for (t in SyncSchema.SYNC_TABLES) {
-            val defs = allCols(t).joinToString(", ") { c ->
+            val cols = allCols(t)
+            val defs = cols.joinToString(", ") { c ->
                 if (c == "uid") "uid TEXT PRIMARY KEY" else "$c ${colType(c)}"
             }
             db.execSQL("CREATE TABLE IF NOT EXISTS $t ($defs)")
+            // CREATE TABLE IF NOT EXISTS cannot widen a table that already exists, so a column
+            // added to SyncSchema would be invisible on every database created before it and every
+            // write would fail with "no such column". A phone cannot be told to start over, so the
+            // missing columns are added here. Mirrors packages/core/sync-db.mjs createTables.
+            // SQLite's ADD COLUMN appends, so column order on disk may differ from SyncSchema's;
+            // nothing may depend on disk order (the content hash uses syncedCols(), which is
+            // explicitly ordered).
+            val have = HashSet<String>()
+            db.query("PRAGMA table_info($t)").use { c ->
+                val i = c.getColumnIndex("name")
+                while (c.moveToNext()) have.add(c.getString(i))
+            }
+            for (c in cols) if (c !in have) db.execSQL("ALTER TABLE $t ADD COLUMN $c ${colType(c)}")
             // Every table is swept by updated_at during an incremental export.
             db.execSQL("CREATE INDEX IF NOT EXISTS ${t}_updated ON $t(updated_at)")
         }
