@@ -1,6 +1,7 @@
 import { authenticate } from "./auth";
 import { error, json } from "./http";
 import { registerDevice } from "./routes/devices";
+import { postJob, requireDevice } from "./routes/land";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -19,6 +20,15 @@ export default {
     if (method === "GET" && path === "/land/whoami") {
       const device = await authenticate(request, env);
       return device ? json(device) : error("unauthorized", 401);
+    }
+
+    // /land/devices and /land/whoami are matched above, so they keep their own
+    // auth handling; everything else under /land/ requires a device.
+    if (path.startsWith("/land/")) {
+      const device = await requireDevice(request, env);
+      if (device instanceof Response) return device;
+
+      if (method === "POST" && path === "/land/jobs") return postJob(request, env, device);
     }
 
     return error("not found", 404);
