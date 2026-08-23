@@ -109,3 +109,59 @@ optional: uninstalling before it completes destroys what the phone holds, becaus
 **The device must not be wiped until this fetch is done and audited.** The audit is per
 survey and per record type — the completeness table above, regenerated — not a checksum
 comparison against the old device.
+
+---
+
+## The converter writes 15 wrong survey uids
+
+`tools/identity/convert-output.mjs` derives each survey's identity from the **directory
+name**:
+
+```js
+const { village, survey } = splitDirName(name);   // name = "100_1_"
+const token = I.surveyToken(survey);              // -> "100_1"
+```
+
+Because the flat directory names are the lossy pre-2026-08-14 tokens (above), the converter
+tokenizes an already-mangled string. Measured, **15 of 183 surveys get the wrong uid**:
+
+| flat dir | converter writes | correct | true survey |
+|---|---|---|---|
+| `100_1_` | `100_1` | `100_1_B` | `100/1/બ` |
+| `247_3_` | `247_3` | `247_3_A` | `247/3/અ` |
+| `499_2` | `499_2` | `499_2B` | `499/2બ` |
+| `562_1` | `562_1` | `562_1K` | `562/1ક` |
+| `317_2_P` | `317_2_P` | `317_A2_P` | `317/અ2/p` |
+| `247_13_P1` | `247_13_P1` | `247_1+3B_P1` | `247/1+3બ/p1` |
+
+This is not cosmetic. The phone tokenizes from AnyRoR's real survey string, so it produces
+`499_2B`; the desktop produces `499_2`. **Two uids for one parcel — the merge can never
+unite them**, which is the entire premise of
+`docs/specs/2026-08-14-unified-db-and-autofetch-design.md`. And `499_2` would fuse with a
+genuine survey `499/2` if the corpus ever acquired one, which is the 250-survey fusion bug
+CLAUDE.md records, arriving by a different door.
+
+`npm run check:convert` does not catch it: `--check` asserts **idempotence** (two runs
+produce a byte-identical database), not correctness. A consistently-wrong converter passes.
+
+Second defect, same function: every village is placed with
+
+```js
+I.provisionalPlaceId('Anand', '', village)
+```
+
+so Salun Talpad — which is **Kheda / Nadiad** — is recorded under Anand with an empty taluka.
+
+### Why the restructure fixes this for free
+
+In `corpus/`, the leaf path already *is* the answer:
+
+```
+corpus/<District>/<Taluka>/<Village>/<correct token>/
+```
+
+The token was re-derived from the true survey number and the place was resolved from
+content. So the ingest should read `corpus/`, not `output/`, and take identity from the
+path plus `_restructure.json` (which records the true `survey` string for every directory)
+rather than re-tokenizing a directory name. That removes both defects rather than patching
+one.
