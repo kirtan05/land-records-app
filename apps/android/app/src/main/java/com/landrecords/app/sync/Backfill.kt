@@ -1,5 +1,6 @@
 package com.landrecords.app.sync
 
+import org.json.JSONObject
 import android.app.Application
 import android.content.Context
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -106,8 +107,13 @@ object Backfill {
         parts.add("$rows rows")
         parts.add("${s.blobsDownloaded} files")
         parts.add(humanBytes(s.bytesDownloaded))
-        val gap = s.blobsMissing + s.blobsFailed
-        if (gap > 0) parts.add("$gap missing")
+        // NOT blobsMissing + blobsFailed. An object that 404s during the walk increments
+        // blobsFailed, and the post-walk sweep then counts the SAME sha again as blobsMissing,
+        // so one unrecoverable document would report as "2 missing". The sweep is authoritative
+        // — it asks the blob store what is actually absent — so blobsFailed is reported only as
+        // the reason, never added to it.
+        if (s.blobsMissing > 0) parts.add("${s.blobsMissing} missing")
+        if (s.blobsFailed > 0) parts.add("${s.blobsFailed} failed")
         return parts.joinToString(" · ")
     }
 
@@ -138,7 +144,33 @@ object Backfill {
     fun absentFromR2(e: Throwable): Boolean = e is RemoteException && (e.status == 404 || e.status == 410)
 
     /**
-     * Every column a document hangs off — the same four Task 7's projection walks, so "what a
+     * The shas inside an `entry.detail` payload, which is `{"pages":[<sha>, …]}`.
+     *
+     * This is NOT redundant with `entry.blob_sha`. The laptop writes only the FIRST page there
+     * (packages/sync/land.mjs: `blob_sha: got?.pages?.[0]?.uid`), so every later page of a
+     * multi-page red VF-6 entry exists solely inside `detail`. Measured on the real corpus: the
+     * four blob_sha columns yield 231 distinct shas, `detail` yields 174, and 74 of those appear
+     * in no column at all — union 305, which is the true number of referenced documents.
+     * Sweeping only the columns reports a clean restore over 74 documents dad cannot open.
+     *
+     * Pure and total on purpose: a null, a non-JSON string or a payload without `pages` is no
+     * pages, never an exception, because one malformed row must not blind the whole gap report.
+     */
+    fun shasInDetail(detail: String?): List<String> {
+        if (detail.isNullOrBlank()) return emptyList()
+        val pages = runCatching { JSONObject(detail).optJSONArray("pages") }.getOrNull() ?: return emptyList()
+        val out = ArrayList<String>(pages.length())
+        for (i in 0 until pages.length()) {
+            val v = pages.optString(i, "")
+            if (SHA256_HEX.matches(v)) out.add(v)
+        }
+        return out
+    }
+
+    private val SHA256_HEX = Regex("^[0-9a-f]{64}$")
+
+    /**
+     * Every column a document hangs off — the same set Task 7's projection walks, so "what a
      * restore reports missing" and "what the projection cannot write" can never drift apart.
      *
      * `ircms_order` is read without joining `ircms_case`: the completeness gate joins because it
@@ -157,6 +189,10 @@ object Backfill {
         val out = ArrayList<String?>()
         for (sql in BLOB_REF_SQL) {
             db.query(sql).use { c -> while (c.moveToNext()) out.add(if (c.isNull(0)) null else c.getString(0)) }
+        }
+        // The pages after the first live only here — see [shasInDetail].
+        db.query("SELECT detail FROM entry WHERE deleted = 0 AND detail IS NOT NULL").use { c ->
+            while (c.moveToNext()) if (!c.isNull(0)) out.addAll(shasInDetail(c.getString(0)))
         }
         return out
     }

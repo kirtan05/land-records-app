@@ -145,9 +145,57 @@ class BackfillPlanTest {
     fun summaryNamesTheGap() {
         val done = Backfill.State(blobsDownloaded = 12, bytesDownloaded = 38L * 1024 * 1024)
         assertEquals("0 rows · 12 files · 38 MB", Backfill.summary(done))
+        // NOT "4 missing". blobsMissing comes from the post-walk sweep asking the blob store
+        // what is absent; blobsFailed counts objects that 404'd during the walk. A single
+        // unrecoverable document lands in BOTH — the batch that references it imports in the
+        // same run — so summing them reports one lost document as two.
         assertEquals(
-            "0 rows · 12 files · 38 MB · 4 missing",
+            "0 rows · 12 files · 38 MB · 3 missing · 1 failed",
             Backfill.summary(done.copy(blobsMissing = 3, blobsFailed = 1)),
         )
+    }
+
+    // ---- entry.detail.pages ------------------------------------------------
+    //
+    // The laptop writes only the FIRST page into entry.blob_sha, so every later page of a
+    // multi-page red VF-6 entry exists solely inside detail. Measured on the real corpus the
+    // four blob_sha columns yield 231 shas and detail yields 74 more — sweeping only the
+    // columns reports a clean restore over 74 documents that cannot be opened.
+
+    private val A = "a".repeat(64)
+    private val B = "b".repeat(64)
+
+    @Test
+    fun `reads every page out of a detail payload`() {
+        assertEquals(listOf(A, B), Backfill.shasInDetail("""{"pages":["$A","$B"]}"""))
+    }
+
+    @Test
+    fun `a detail with no pages is no pages`() {
+        assertEquals(emptyList<String>(), Backfill.shasInDetail("""{"other":1}"""))
+    }
+
+    /** One malformed row must not blind the whole gap report. */
+    @Test
+    fun `null and malformed detail yield nothing rather than throwing`() {
+        assertEquals(emptyList<String>(), Backfill.shasInDetail(null))
+        assertEquals(emptyList<String>(), Backfill.shasInDetail(""))
+        assertEquals(emptyList<String>(), Backfill.shasInDetail("not json"))
+        assertEquals(emptyList<String>(), Backfill.shasInDetail("""{"pages":"nope"}"""))
+    }
+
+    /** Anything that is not a sha256 is not a blob reference, whatever it is doing in there. */
+    @Test
+    fun `non-sha entries are dropped`() {
+        assertEquals(listOf(A), Backfill.shasInDetail("""{"pages":["$A","","xyz","${"A".repeat(64)}"]}"""))
+    }
+
+    /** The two counters overlap by construction, so summary must not add them. */
+    @Test
+    fun `summary reports the sweep and the walk failure separately`() {
+        val s = Backfill.State(blobsMissing = 4, blobsFailed = 4)
+        val out = Backfill.summary(s)
+        assertTrue("expected both counts, got: $out", out.contains("4 missing") && out.contains("4 failed"))
+        assertTrue("must not sum to 8: $out", !out.contains("8 missing"))
     }
 }
