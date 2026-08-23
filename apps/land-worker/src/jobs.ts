@@ -101,3 +101,71 @@ export async function claim(
 
   return row ?? null;
 }
+
+/**
+ * Mark a job done. Returns "not_holder" if the caller does not hold its claim —
+ * a worker whose claim expired must not be able to overwrite the result of
+ * whoever legitimately took over.
+ */
+export async function complete(
+  env: Env,
+  deviceId: string,
+  jobId: string,
+  lamport: number,
+): Promise<"ok" | "not_found" | "not_holder"> {
+  const row = await env.DB.prepare("SELECT claimed_by FROM job WHERE id = ?1")
+    .bind(jobId)
+    .first<{ claimed_by: string | null }>();
+  if (!row) return "not_found";
+  if (row.claimed_by !== deviceId) return "not_holder";
+
+  await env.DB.prepare(
+    "UPDATE job SET state = 'done', done_lamport = ?2, claim_expires = NULL, updated_at = ?3 WHERE id = ?1",
+  )
+    .bind(jobId, lamport, Math.floor(Date.now() / 1000))
+    .run();
+  return "ok";
+}
+
+/** Record a failure and release the claim so the job can be retried. */
+export async function fail(
+  env: Env,
+  deviceId: string,
+  jobId: string,
+  message: string,
+): Promise<"ok" | "not_found" | "not_holder"> {
+  const row = await env.DB.prepare("SELECT claimed_by FROM job WHERE id = ?1")
+    .bind(jobId)
+    .first<{ claimed_by: string | null }>();
+  if (!row) return "not_found";
+  if (row.claimed_by !== deviceId) return "not_holder";
+
+  await env.DB.prepare(
+    "UPDATE job SET state = 'failed', last_error = ?2, claimed_by = NULL, claim_expires = NULL, updated_at = ?3 WHERE id = ?1",
+  )
+    .bind(jobId, message.slice(0, 500), Math.floor(Date.now() / 1000))
+    .run();
+  return "ok";
+}
+
+export interface JobRow {
+  id: string;
+  survey_uid: string;
+  state: string;
+  attempts: number;
+  claimed_by: string | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Inspection. This is what makes a stuck job queryable instead of invisible. */
+export async function listJobs(env: Env, state?: string): Promise<JobRow[]> {
+  const sql =
+    "SELECT id, survey_uid, state, attempts, claimed_by, last_error, created_at, updated_at FROM job" +
+    (state ? " WHERE state = ?1" : "") +
+    " ORDER BY created_at DESC LIMIT 200";
+  const stmt = state ? env.DB.prepare(sql).bind(state) : env.DB.prepare(sql);
+  const { results } = await stmt.all<JobRow>();
+  return results;
+}

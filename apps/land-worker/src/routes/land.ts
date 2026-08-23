@@ -1,6 +1,6 @@
 import { authenticate, type Device } from "../auth";
 import { error, json } from "../http";
-import { claim, enqueue } from "../jobs";
+import { claim, complete, enqueue, fail, listJobs } from "../jobs";
 
 export async function requireDevice(
   request: Request,
@@ -27,4 +27,42 @@ export async function postClaim(request: Request, env: Env, device: Device): Pro
   const ttl = Number(env.CLAIM_TTL_SECONDS);
   const job = await claim(env, device.id, ttl);
   return job ? json(job) : new Response(null, { status: 204 });
+}
+
+export async function postDone(
+  request: Request,
+  env: Env,
+  device: Device,
+  jobId: string,
+): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as { lamport?: unknown };
+  if (typeof body.lamport !== "number" || !Number.isFinite(body.lamport)) {
+    return error("lamport must be a number", 400);
+  }
+  const outcome = await complete(env, device.id, jobId, body.lamport);
+  if (outcome === "not_found") return error("no such job", 404);
+  if (outcome === "not_holder") return error("caller does not hold this claim", 409);
+  return json({ ok: true });
+}
+
+export async function postFail(
+  request: Request,
+  env: Env,
+  device: Device,
+  jobId: string,
+): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as { error?: unknown };
+  const message = typeof body.error === "string" ? body.error : "unspecified";
+  const outcome = await fail(env, device.id, jobId, message);
+  if (outcome === "not_found") return error("no such job", 404);
+  if (outcome === "not_holder") return error("caller does not hold this claim", 409);
+  return json({ ok: true });
+}
+
+export async function getJobs(url: URL, env: Env): Promise<Response> {
+  const state = url.searchParams.get("state") ?? undefined;
+  if (state && !["pending", "done", "failed"].includes(state)) {
+    return error("unknown state", 400);
+  }
+  return json({ jobs: await listJobs(env, state) });
 }
