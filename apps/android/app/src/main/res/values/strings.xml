@@ -162,6 +162,8 @@
     <string name="theme_system_en">System</string>
     <string name="backup_gu">બેકઅપ અને નિકાસ</string>
     <string name="backup_en">Backup &amp; export</string>
+    <string name="backfill_gu">ડેટા પાછો લાવો</string>
+    <string name="backfill_en">Backfill data</string>
     <string name="handover_gu">નિશાનીઓ મોકલો</string>
     <string name="handover_en">Send marks &amp; links</string>
     <string name="pdf_layout_gu">PDF લેઆઉટ</string>
