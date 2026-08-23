@@ -50,9 +50,22 @@ class LibraryWriter(private val context: Context) {
         Filed(pdfPath, sourceFile.absolutePath)
     }
 
+    /**
+     * Writes one file at the root of the visible library — `Documents/LandRecords/<name>` —
+     * rather than under a survey folder. Used by [HandoverExport], whose whole point is a copy
+     * reachable by a file manager or a USB cable.
+     */
+    fun writeToLibraryRoot(name: String, mime: String, bytes: ByteArray): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            writeViaMediaStore("", name, mime, bytes)
+        } else {
+            val base = LandRecordsStorage.libraryRoot().apply { mkdirs() }
+            File(base, name).apply { writeBytes(bytes) }.absolutePath
+        }
+
     private fun writeViaMediaStore(relSubDir: String, name: String, mime: String, bytes: ByteArray): String {
         val resolver = context.contentResolver
-        val fullRel = "${Environment.DIRECTORY_DOCUMENTS}/${LandRecordsStorage.ROOT_DIR_NAME}/$relSubDir"
+        val fullRel = "${Environment.DIRECTORY_DOCUMENTS}/${LandRecordsStorage.ROOT_DIR_NAME}/$relSubDir".trimEnd('/')
         val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
         // Replace any existing file at this logical path so re-fetch overwrites cleanly.

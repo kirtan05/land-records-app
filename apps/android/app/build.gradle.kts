@@ -16,8 +16,8 @@ android {
         applicationId = "com.landrecords.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.13.0"
+        versionCode = 27
+        versionName = "0.14.0"
         vectorDrawables { useSupportLibrary = true }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Every target device is arm64; keep other ABIs out of the APK.

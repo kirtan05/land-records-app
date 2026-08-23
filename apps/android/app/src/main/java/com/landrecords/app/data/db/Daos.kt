@@ -16,6 +16,10 @@ interface PropertyDao {
     @Query("SELECT * FROM properties WHERE id = :id")
     suspend fun byId(id: Long): PropertyEntity?
 
+    /** One-shot list, for whole-library passes that are not driven by the UI. */
+    @Query("SELECT * FROM properties ORDER BY district, taluka, village")
+    suspend fun allOnce(): List<PropertyEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(property: PropertyEntity): Long
 
@@ -39,6 +43,9 @@ interface SurveyDao {
 
     @Query("SELECT * FROM surveys WHERE id = :id")
     suspend fun byIdOnce(id: Long): SurveyEntity?
+
+    @Query("SELECT * FROM surveys WHERE propertyId = :propertyId ORDER BY normalized")
+    suspend fun forPropertyOnce(propertyId: Long): List<SurveyEntity>
 
     @Query("SELECT * FROM surveys WHERE surveyNo LIKE '%' || :q || '%' ORDER BY normalized")
     fun search(q: String): Flow<List<SurveyEntity>>
@@ -109,6 +116,9 @@ interface RecordDao {
 
     @Query("SELECT * FROM records WHERE id = :id")
     suspend fun findById(id: Long): RecordEntity?
+
+    @Query("SELECT * FROM records WHERE surveyId = :surveyId AND mark IS NOT NULL")
+    suspend fun markedForSurveyOnce(surveyId: Long): List<RecordEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(record: RecordEntity): Long
