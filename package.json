@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Gujarat land-records toolkit (AnyRoR + iRCMS) and the Android app it feeds",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "engines": {
     "node": ">=20"
