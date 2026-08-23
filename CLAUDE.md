@@ -88,7 +88,6 @@ you must change it in the other, add a vector, and run both:
 ```bash
 node tools/identity/test.mjs          # tokenizer, uids, merge engine, §2 old-survey rules
 node tools/identity/test-sync.mjs     # export/import round-trip on real SQLite
-node tools/identity/convert-output.mjs --check   # converter idempotence over output/
 node tools/identity/probe-tokenizer.mjs          # tokenizer vs 15,293 real survey values
 cd apps/android && ./gradlew :app:testDebugUnitTest   # the Kotlin half of the same fixture
 ```

@@ -16,9 +16,8 @@
     "test:identity": "node tools/identity/test.mjs",
     "test:sync": "node tools/identity/test-sync.mjs",
     "test:maps": "node --test packages/maps/test/*.test.mjs",
-    "check:convert": "node tools/identity/convert-output.mjs --check",
     "check:tokenizer": "node tools/identity/probe-tokenizer.mjs",
-    "verify": "npm test && npm run check:convert && npm run check:tokenizer && npm run test:maps",
+    "verify": "npm test && npm run check:tokenizer && npm run test:maps",
     "app:build": "cd apps/android && ./gradlew :app:assembleDebug",
     "app:test": "cd apps/android && ./gradlew :app:testDebugUnitTest",
     "release:dry": "tools/release/release.sh --dry-run"

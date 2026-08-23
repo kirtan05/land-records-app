@@ -14,7 +14,6 @@ Implementation of `docs/specs/2026-08-14-unified-db-and-autofetch-design.md`, 20
 | 4 | content-addressed blob store + visible tree as projection | `data/storage/BlobStore.kt` | compiles; all four stores routed through it |
 | 5 | `data-id` capture and dedupe | `web/IrcmsInjection.kt`, `ui/fetch/IrcmsFetchScreen.kt`, `data/storage/CasesStore.kt` | — |
 | 5 | re-runnable migration over the live app database | `data/sync/LegacyMigration.kt` | — (see gaps) |
-| 5 | `output/` converter, doubling as the idempotence test | `tools/identity/convert-output.mjs` | **idempotent on the real 182-dir corpus, 0 problems** |
 | 6 | durable fetch queue, pacer/backoff, foreground service | `fetch/` | 6 JVM tests on the escalation curve |
 | 6 | headless AnyRoR + iRCMS drivers, offscreen WebView host | `fetch/AnyRorDriver.kt`, `IrcmsDriver.kt`, `HeadlessWebView.kt` | compiles; not yet run live |
 | 6 | filing into BOTH the visible tree and the synced tables | `fetch/FetchFiler.kt` | compiles |

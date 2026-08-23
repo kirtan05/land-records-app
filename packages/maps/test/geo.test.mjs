@@ -20,5 +20,11 @@ test('a page point maps into Gujarat', () => {
 });
 
 test('pageToLatLng is a plain affine application', () => {
-  assert.deepEqual(pageToLatLng([1, 0, 0, 1, 0, 0], [3, 4]), [4, 3]);
+  // The matrix is stored as two rows, LAT first then LNG:
+  //     lat = a*x + b*y + c        lng = d*x + e*y + f
+  // which is why the real Badarkha transform carries 22.86 in slot c and 72.43 in slot f —
+  // a latitude and a longitude, sitting where the constants belong. The identity for that
+  // layout is [1,0,0, 0,1,0], NOT [1,0,0,1,0,0]: the latter reads as "lat = x, lng = x",
+  // a degenerate matrix that maps the whole page onto a diagonal.
+  assert.deepEqual(pageToLatLng([1, 0, 0, 0, 1, 0], [3, 4]), [3, 4]);
 });
