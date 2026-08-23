@@ -1,6 +1,14 @@
 import { authenticate, type Device } from "../auth";
 import { error, json } from "../http";
 import { claim, complete, enqueue, fail, listJobs } from "../jobs";
+import {
+  isSignableKey,
+  manifestSince,
+  registerObject,
+  validateEntry,
+  type ObjectEntry,
+  type ObjectKind,
+} from "../manifest";
 
 export async function requireDevice(
   request: Request,
@@ -65,4 +73,28 @@ export async function getJobs(url: URL, env: Env): Promise<Response> {
     return error("unknown state", 400);
   }
   return json({ jobs: await listJobs(env, state) });
+}
+
+export async function postObject(request: Request, env: Env, device: Device): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as Partial<ObjectEntry>;
+  const entry = {
+    key: String(body.key ?? ""),
+    kind: body.kind as ObjectKind,
+    size: Number(body.size),
+    lamport: body.lamport,
+  };
+  const problem = validateEntry(entry);
+  if (problem) return error(problem, 400);
+  return json(await registerObject(env, device.id, entry));
+}
+
+export async function getManifest(url: URL, env: Env): Promise<Response> {
+  const since = Number(url.searchParams.get("since") ?? 0);
+  if (!Number.isFinite(since) || since < 0) return error("since must be a non-negative number", 400);
+  const limit = Math.min(Number(url.searchParams.get("limit") ?? 1000), 1000);
+
+  const objects = await manifestSince(env, since, limit);
+  // When nothing is new the cursor must not move, so a client can poll safely.
+  const cursor = objects.length > 0 ? objects[objects.length - 1].seq : since;
+  return json({ objects, cursor });
 }

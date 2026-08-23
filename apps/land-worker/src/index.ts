@@ -1,7 +1,16 @@
 import { authenticate } from "./auth";
 import { error, json } from "./http";
 import { registerDevice } from "./routes/devices";
-import { getJobs, postClaim, postDone, postFail, postJob, requireDevice } from "./routes/land";
+import {
+  getJobs,
+  getManifest,
+  postClaim,
+  postDone,
+  postFail,
+  postJob,
+  postObject,
+  requireDevice,
+} from "./routes/land";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -37,6 +46,9 @@ export default {
 
       const failMatch = path.match(/^\/land\/jobs\/([0-9a-f]{24})\/fail$/);
       if (method === "POST" && failMatch) return postFail(request, env, device, failMatch[1]);
+
+      if (method === "POST" && path === "/land/objects") return postObject(request, env, device);
+      if (method === "GET" && path === "/land/manifest") return getManifest(url, env);
     }
 
     return error("not found", 404);
