@@ -54,3 +54,50 @@ export async function enqueue(
 
   return { id, state: "pending", created: true };
 }
+
+export interface ClaimedJob {
+  id: string;
+  survey_uid: string;
+}
+
+/**
+ * Atomically take the oldest claimable job, or return null.
+ *
+ * This is ONE statement on purpose. A read-then-write version passes every
+ * sequential test and then hands the same job to two workers under concurrency,
+ * which is exactly the failure the D1-backed queue exists to prevent. The
+ * subselect picks the candidate and the outer UPDATE re-checks the predicate,
+ * so a row claimed between the two is simply not matched.
+ *
+ * A claim whose expiry has passed is claimable again: a worker that dies
+ * mid-job releases it by timeout rather than by anyone noticing.
+ */
+export async function claim(
+  env: Env,
+  deviceId: string,
+  ttlSeconds: number,
+): Promise<ClaimedJob | null> {
+  const now = Math.floor(Date.now() / 1000);
+
+  const row = await env.DB.prepare(
+    `UPDATE job
+        SET claimed_by = ?1,
+            claim_expires = ?2,
+            attempts = attempts + 1,
+            updated_at = ?3
+      WHERE id = (
+              SELECT id FROM job
+               WHERE state = 'pending'
+                 AND (claimed_by IS NULL OR claim_expires IS NULL OR claim_expires < ?3)
+               ORDER BY created_at, id
+               LIMIT 1
+            )
+        AND state = 'pending'
+        AND (claimed_by IS NULL OR claim_expires IS NULL OR claim_expires < ?3)
+    RETURNING id, survey_uid`,
+  )
+    .bind(deviceId, now + ttlSeconds, now)
+    .first<ClaimedJob>();
+
+  return row ?? null;
+}

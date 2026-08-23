@@ -1,7 +1,7 @@
 import { authenticate } from "./auth";
 import { error, json } from "./http";
 import { registerDevice } from "./routes/devices";
-import { postJob, requireDevice } from "./routes/land";
+import { postClaim, postJob, requireDevice } from "./routes/land";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -29,6 +29,7 @@ export default {
       if (device instanceof Response) return device;
 
       if (method === "POST" && path === "/land/jobs") return postJob(request, env, device);
+      if (method === "POST" && path === "/land/jobs/claim") return postClaim(request, env, device);
     }
 
     return error("not found", 404);

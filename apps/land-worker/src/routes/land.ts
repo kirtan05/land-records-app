@@ -1,6 +1,6 @@
 import { authenticate, type Device } from "../auth";
 import { error, json } from "../http";
-import { enqueue } from "../jobs";
+import { claim, enqueue } from "../jobs";
 
 export async function requireDevice(
   request: Request,
@@ -17,4 +17,14 @@ export async function postJob(request: Request, env: Env, device: Device): Promi
     return error("survey_uid is required", 400);
   }
   return json(await enqueue(env, device.id, surveyUid));
+}
+
+export async function postClaim(request: Request, env: Env, device: Device): Promise<Response> {
+  // Only a 'worker' device may take jobs. Dad's phone announces work; it never
+  // claims work on behalf of anyone else.
+  if (device.role !== "worker") return error("device role may not claim jobs", 403);
+
+  const ttl = Number(env.CLAIM_TTL_SECONDS);
+  const job = await claim(env, device.id, ttl);
+  return job ? json(job) : new Response(null, { status: 204 });
 }
