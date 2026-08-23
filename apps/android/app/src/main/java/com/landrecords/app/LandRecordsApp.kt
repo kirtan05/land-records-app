@@ -39,9 +39,21 @@ class LandRecordsApp : Application() {
         // pdfbox needs its resource loader wired to a context before any merge.
         com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(applicationContext)
         appScope.launch {
-            repository.seedIfEmpty()
-            // Backfill the already-generated desktop records (pushed to the app's files dir).
-            com.landrecords.app.data.storage.SeedImporter.run(this@LandRecordsApp, repository, libraryWriter)
+            // The seed and the bundled desktop import plant rows this build did not fetch, and
+            // SyncDb.stamp gives them `max(now, watermark)` — a timestamp that BEATS every row
+            // restored from R2. MergeEngine then answers KEEP_LOCAL for each colliding uid and
+            // silently discards the authoritative row, `record_set.blob_sha` included: the bytes
+            // arrive in BlobStore and the only pointer to them is thrown away. Measured against
+            // the real corpus, that lost the blob_sha of all 9 Bharoda INTEGRATED records and
+            // replaced real area/tenure/as_of with fabricated seed values.
+            //
+            // So a build that can restore from the corpus must not fabricate. Both are deleted
+            // outright later in the cutover; until then this guard is what makes Backfill safe.
+            if (!com.landrecords.app.sync.SyncRemote.isConfigured()) {
+                repository.seedIfEmpty()
+                // Backfill the already-generated desktop records (pushed to the app's files dir).
+                com.landrecords.app.data.storage.SeedImporter.run(this@LandRecordsApp, repository, libraryWriter)
+            }
             // Clean AnyRoR "- <code>" suffixes off village names, then collapse duplicate cards.
             repository.stripPlaceCodeSuffixes()
             // Collapse a village saved twice in two scripts (Bharoda vs ભરોડા) — moves its files

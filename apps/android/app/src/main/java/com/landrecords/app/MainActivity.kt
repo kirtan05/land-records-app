@@ -44,7 +44,11 @@ class MainActivity : ComponentActivity() {
             // Guarded by a prefs flag so it runs a single time per install rather than every open.
             runCatching {
                 val prefs = app.getSharedPreferences("migration", android.content.Context.MODE_PRIVATE)
-                if (!prefs.getBoolean("v1_done", false)) {
+                // Same reason as the seed guard in LandRecordsApp: this copies Room rows into the
+                // synced tables stamped `now`, which outranks everything restored from R2 and
+                // makes MergeEngine discard the authoritative row without saying so. On a device
+                // that already migrated, the flag below has long since skipped it anyway.
+                if (!com.landrecords.app.sync.SyncRemote.isConfigured() && !prefs.getBoolean("v1_done", false)) {
                     com.landrecords.app.data.sync.LegacyMigration.backup(app)
                     val report = com.landrecords.app.data.sync.LegacyMigration.run(app)
                     prefs.edit().putBoolean("v1_done", true).apply()
