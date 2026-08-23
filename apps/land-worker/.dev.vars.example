@@ -1,0 +1,15 @@
+# Copy to .dev.vars for local development, and NEVER commit .dev.vars.
+#
+# This file has a second job beyond `wrangler dev`: `wrangler types` reads it to
+# put the secret names into the generated `Env`. Without it `npm run typecheck`
+# fails with "Property 'AUTH_PEPPER' does not exist on type 'Env'", because
+# wrangler.jsonc only declares vars and bindings, never secrets.
+#
+# In production each of these is set with:  wrangler secret put <NAME>
+# Generate the two random ones with:        openssl rand -hex 32
+
+AUTH_PEPPER="replace-me-with-openssl-rand-hex-32"
+ADMIN_TOKEN="replace-me-with-openssl-rand-hex-32"
+R2_ACCOUNT_ID="replace-me-with-the-cloudflare-account-id"
+R2_ACCESS_KEY_ID="replace-me-with-the-r2-api-token-access-key-id"
+R2_SECRET_ACCESS_KEY="replace-me-with-the-r2-api-token-secret"

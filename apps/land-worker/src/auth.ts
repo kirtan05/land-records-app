@@ -15,7 +15,7 @@
 
 const encoder = new TextEncoder();
 
-function toHex(buffer: ArrayBuffer): string {
+function toHex(buffer: ArrayBufferLike): string {
   let out = "";
   for (const byte of new Uint8Array(buffer)) out += byte.toString(16).padStart(2, "0");
   return out;

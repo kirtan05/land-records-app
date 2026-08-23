@@ -9,6 +9,7 @@ import {
   type ObjectEntry,
   type ObjectKind,
 } from "../manifest";
+import { presign } from "../presign";
 
 export async function requireDevice(
   request: Request,
@@ -97,4 +98,18 @@ export async function getManifest(url: URL, env: Env): Promise<Response> {
   // When nothing is new the cursor must not move, so a client can poll safely.
   const cursor = objects.length > 0 ? objects[objects.length - 1].seq : since;
   return json({ objects, cursor });
+}
+
+export async function postPresign(request: Request, env: Env, _device: Device): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as { key?: unknown; method?: unknown };
+  const key = String(body.key ?? "");
+  const method = body.method;
+
+  if (method !== "GET" && method !== "PUT") return error("method must be GET or PUT", 400);
+  if (!isSignableKey(key)) return error("key is outside the signable namespaces", 400);
+
+  return json({
+    url: await presign(env, key, method),
+    expires_in: Number(env.PRESIGN_TTL_SECONDS),
+  });
 }

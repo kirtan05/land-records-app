@@ -9,6 +9,7 @@ import {
   postFail,
   postJob,
   postObject,
+  postPresign,
   requireDevice,
 } from "./routes/land";
 
@@ -49,6 +50,7 @@ export default {
 
       if (method === "POST" && path === "/land/objects") return postObject(request, env, device);
       if (method === "GET" && path === "/land/manifest") return getManifest(url, env);
+      if (method === "POST" && path === "/land/presign") return postPresign(request, env, device);
     }
 
     return error("not found", 404);
