@@ -3151,6 +3151,25 @@ cd ~/Desktop/projects/irmsc; and npm run verify
 
 This is the user's flow, end to end, in order — and it is the only test that matters. **The tablet is the rehearsal; dad's device is the performance.** Do not run step 2 on dad's phone until the tablet has been through the whole list green.
 
+> **ORDERING THAT SAVES DAD'S MARKS — do this before he updates.**
+>
+> Opening at version 4 (above) means an in-place update KEEPS the 16 synced tables, so anything
+> already in the synced `mark` table survives the update. But dad's oldest marks are not there
+> yet: colour marks shipped in v0.8.1 (2026-08-08) and `MarkSync` — the dual-write into the
+> synced table — only shipped in v0.13.0 (2026-08-15). Marks set in that window live ONLY in
+> Room's `records.mark` and the per-item JSON manifests, and this build deletes both.
+>
+> `MarkBackfill` (v0.14.0) recovers exactly those, and it runs when he taps
+> **Settings → Send marks & links**. So:
+>
+> 1. On the CURRENT app (v0.14.0), dad taps **Send marks & links**. That runs the backfill,
+>    moving every legacy mark into the synced `mark` table, and shares the export.
+> 2. Only then does he update.
+>
+> Do it in that order and he keeps his marks. Do it the other way and the pre-v0.13.0 ones are
+> gone — which is survivable (he can re-mark) but entirely avoidable. The toast reports
+> `(+N recovered)`; if N is greater than zero, step 1 just earned its place.
+
 ```fish
 # 1. the laptop fetches FRESH, so the corpus is complete before anything is thrown away,
 #    then pushes it. Completeness — not a hash — is the gate.

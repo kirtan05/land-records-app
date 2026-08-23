@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.io.File
 
 plugins {
     // Built-in Kotlin disabled in gradle.properties so kapt (Room) works.
@@ -7,6 +8,26 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.kapt)
 }
+
+/**
+ * The land-worker bearer token for device `dad-phone`.
+ *
+ * Resolution order: -PlandToken=… , then $LAND_TOKEN, then DEVICE_TOKEN_DAD_PHONE in
+ * ~/Desktop/projects/land-worker-secrets.txt — the same file packages/sync/land.mjs reads,
+ * which lives OUTSIDE the repo. The repo is shared and its history was purged of secrets, so
+ * a token in a .kt file would be a committed secret; this one only ever exists in build/.
+ *
+ * Empty is a valid outcome: a build on another machine still compiles, and Settings says
+ * "Sync not configured" instead of throwing a 401 the user cannot read.
+ */
+val landSecrets = File(System.getProperty("user.home"), "Desktop/projects/land-worker-secrets.txt")
+val landToken: String = (
+    providers.gradleProperty("landToken").orNull
+        ?: System.getenv("LAND_TOKEN")
+        ?: landSecrets.takeIf { it.isFile }
+            ?.let { Regex("^DEVICE_TOKEN_DAD_PHONE=(.+)$", RegexOption.MULTILINE).find(it.readText())?.groupValues?.get(1) }
+        ?: ""
+    ).trim()
 
 android {
     namespace = "com.landrecords.app"
@@ -22,6 +43,11 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Every target device is arm64; keep other ABIs out of the APK.
         ndk { abiFilters += "arm64-v8a" }
+
+        // Not a secret: the API host and the device id. The token is.
+        buildConfigField("String", "LAND_API", "\"https://kirtanjain.com\"")
+        buildConfigField("String", "LAND_DEVICE", "\"dad-phone\"")
+        buildConfigField("String", "LAND_TOKEN", "\"$landToken\"")
     }
 
     // Public update APKs ship WITHOUT the 125 MB personal data seed: build with
@@ -59,6 +85,19 @@ android {
 
     buildFeatures {
         compose = true
+        // AGP 9 does not generate BuildConfig unless asked. Without this the class does not exist.
+        buildConfig = true
+    }
+
+    testOptions {
+        unitTests {
+            // The unit-test android.jar is a stub: every method throws "not mocked" unless this
+            // is set. Pure functions in this app log through android.util.Log on their failure
+            // paths (SyncRemote.postJob, and later parseCaseList's catch and Backfill.run), so
+            // without this a test that drives a failure path fails on the LOGGING rather than on
+            // the assertion — and the message names neither. Defaults make Log.w a no-op → 0.
+            isReturnDefaultValues = true
+        }
     }
 
     // The 125 MB data seed is already-compressed PDFs — don't let aapt slow-deflate them
