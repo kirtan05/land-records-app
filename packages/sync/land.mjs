@@ -1301,11 +1301,23 @@ function surveysWithGaps(db, { only } = {}) {
 
   const held = new Map();
   for (const r of db.prepare('SELECT survey_uid, record_type, doc_count, blob_sha FROM record_set WHERE deleted = 0').all()) {
+    // `[].every()` is TRUE. A record_set that CLAIMS documents while carrying no child rows at
+    // all would therefore pass "all its blobs are held" vacuously — and it did: all 9 Bharoda
+    // surveys claimed 4-12 VF-7/12 documents and 29 iRCMS cases with zero vf_scan and zero
+    // ircms_case rows, and the gate called every one of them complete. 59 documents that exist
+    // only on the tablet were one "safe to uninstall" away from being destroyed.
+    //
+    // So doc_count is the claim and the child rows are the evidence, and the claim only counts
+    // as met when the evidence exists AND its bytes are held. doc_count 0 is a real answer
+    // ("checked, none found") and stays complete.
+    const covers = (claim, children) =>
+      !claim ? true : children.length > 0 && children.every(haveBlob);
+
     let ok;
     if (r.record_type === 'INTEGRATED') ok = haveBlob(r.blob_sha);
     else if (r.record_type === 'DEEDS') ok = !r.doc_count || haveBlob(r.blob_sha);
-    else if (r.record_type === 'VF712') ok = (scansBySurvey.get(r.survey_uid) ?? []).every(haveBlob);
-    else ok = (ordersBySurvey.get(r.survey_uid) ?? []).every(haveBlob);
+    else if (r.record_type === 'VF712') ok = covers(r.doc_count, scansBySurvey.get(r.survey_uid) ?? []);
+    else ok = covers(r.doc_count, ordersBySurvey.get(r.survey_uid) ?? []);
     if (!ok) continue;
     if (!held.has(r.survey_uid)) held.set(r.survey_uid, new Set());
     held.get(r.survey_uid).add(r.record_type);
