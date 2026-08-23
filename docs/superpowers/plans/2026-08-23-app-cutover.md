@@ -3182,7 +3182,16 @@ Only then repeat the whole list on dad's device.
 >    merges on top. The legacy trio is then dropped by an explicit `DROP TABLE IF EXISTS` rather
 >    than by a downgrade rebuild.
 >
-> Do not run the release script until this is decided.
+> **DECIDED: option 2 — open at version 4.**
+>
+> `Callback(4)`, `onUpgrade` no-ops (the synced tables already exist and `createTables` widens
+> them), and the legacy trio goes by explicit `DROP TABLE IF EXISTS properties/surveys/records`
+> in `onUpgrade`. `onDowngrade` keeps `rebuild(db)` for the genuine fresh-install path.
+>
+> This is strictly better than uninstall-first: an in-place update KEEPS the 16 synced tables,
+> so a device that already holds rows — including marks dad authored — keeps them, and Backfill
+> merges the laptop's corpus on top rather than replacing it. The uninstall becomes optional
+> rather than load-bearing, which removes the one irreversible step from the whole cutover.
 
 ```fish
 cd ~/Desktop/projects/irmsc
