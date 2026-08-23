@@ -35,6 +35,9 @@ packages/whatsapp/export/
 
 # ============ Generated / bulky data (kept locally, not in VCS) ============
 output/
+# The restructured corpus — the same land records as output/, hardlinked into
+# District/Taluka/Village/<token>/. Personal data: never commit.
+corpus/
 dist/
 *.zip
 
