@@ -2,25 +2,37 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Collapse the app onto the 16 synced tables as its only schema, give Settings a "Backfill data" button that restores everything from R2 through the live Worker, and delete every screen that reaches AnyRoR or migrates old data — so dad can uninstall, install clean, tap once, and have his library back.
+**Goal:** Collapse the app onto the 16 synced tables as its only schema, give Settings a "Backfill data" button that restores everything from R2 through the live Worker — **rows, bytes, and the visible `Documents/LandRecords` tree dad browses** — and delete every screen that reaches AnyRoR or migrates old data, so dad can uninstall, install clean, tap once, and have his library back.
 
 **Architecture:** The app stops being a scraper with a database and becomes a reader of one. `SyncRemote` talks to the Worker at `https://kirtanjain.com/land/*` as device `dad-phone` (role `client`), walks the D1 manifest from `seq 0`, presigns and downloads each `db/<device>/<lamport>.ndjson.gz` batch into `SyncDb.importBundle`, and each `blobs/<sha256>` into `BlobStore`. Room is demoted to the SQLite open helper; every read becomes a hand-written query over `place` / `survey` / `record_set` / `mark`. `fetch/`, `web/` and `captcha/` survive but are reachable only from the durable queue, never from a screen.
+
+Rows and bytes are only two thirds of a restore. `BlobStore` is content-addressed — `filesDir/blobs/<sha256>` — and dad has never seen it. What he opens is the **projection**: `Documents/LandRecords/<District>/<Taluka>/<Village>/Survey <N>/…` plus the four per-item JSON stores under `filesDir/source/…`. Nothing in the wire format rebuilds that on its own, so Task 7 is a projection pass that walks `record_set.blob_sha` / `vf_scan.blob_sha` / `entry.blob_sha` / `ircms_order.blob_sha`, hard-links each blob into place through `BlobStore.project`, and rewrites `cases.json` / `vf712.json` / `entries.json` / `deeds.json` from the synced rows. Without it a restore ends with a Library dad can browse and cannot open.
 
 **Tech Stack:** Kotlin 2.3.21, Compose, `HttpURLConnection` + `org.json` (the only HTTP and JSON this app has ever used), `java.util.zip.GZIPInputStream`, `androidx.sqlite` `SupportSQLiteDatabase`, JUnit 4 on the JVM.
 
 **Spec:** `docs/specs/2026-08-23-r2-sync-and-compute-offload-design.md` §1, §3, §4, §5, §7
 
-**Prior art:** `docs/superpowers/plans/2026-08-23-land-sync-worker.md` (Plan 1, the Worker this consumes — deployed) and `packages/sync/land.mjs` (Plan 2's client half: the token resolution, the `api()` helper, the push order). Read `land.mjs:205-265` before Task 1 — the phone's client is the same protocol with `get` only.
+**Prior art:** `docs/superpowers/plans/2026-08-23-land-sync-worker.md` (Plan 1, the Worker this consumes — deployed) and `packages/sync/land.mjs` (Plan 2's client half: the token resolution, the `api()` helper, the push order). Read `land.mjs:205-265` before Task 1 — the phone's client is the same protocol with `get` only. Read `land.mjs:1275-1335` (`surveysWithGaps`) before Task 7 — it is the completeness gate this plan's acceptance test copies.
+
+**What changed under this plan after it was first written** (all four are already in the tree; the plan below assumes them):
+
+1. **`record_set` gained `blob_sha`.** Added to BOTH mirrors — `packages/core/sync-schema.mjs:51` and `SyncSchema.kt` — and to `tools/identity/vectors.json`; verified identical, 16 tables, column for column. The synced schema previously had nowhere to point a record set at its document: the app keeps that pointer in `RecordEntity.pdfPath`, which is LOCAL and never synced, so the sync carried the bytes and lost the pointer. Measured on the real tablet export, **71 of 201 `blob` rows were referenced by nothing, 60 of them the tablet's record-set PDFs.** `land.mjs:918-920` now writes `blob_sha = <the captured page's sha>` on the INTEGRATED and DEEDS rows.
+2. **`SyncDb.createTables` widens an existing table.** Both halves now read `PRAGMA table_info` and `ALTER TABLE … ADD COLUMN` for anything missing, because `CREATE TABLE IF NOT EXISTS` cannot widen. **No step in this plan may assume that adding a column requires a wipe** — a phone cannot be told to start over.
+3. **R2 is no longer empty.** The laptop has pushed 204 blobs (54 MB) and 917 rows as `db/laptop/1.ndjson.gz`; `GET /land/manifest?since=0` returns objects. Every "if the laptop has not pushed yet" caveat below is therefore already satisfied — the checks stay as *checks*, not as gates that might not fire.
+4. **The completeness gate means holding the DOCUMENT, not holding a row** (`land.mjs:1277-1284`). A row imported from the phone names a blob whose bytes live on the phone; a machine that trusts the row reports the survey complete and leaves the document unrecoverable. Measured: 29 `vf_scan` rows across 5 surveys pointed at bytes the laptop had never seen. **Acceptance for this plan is completeness per survey — never a sha comparison, never a `SyncDb.fingerprint` match.** Two machines that hold the same documents are converged even when their row sets differ.
 
 ## Global Constraints
 
 - **Every task ends with the app compiling and its tests passing.** `./gradlew :app:assembleDebug` **and** `./gradlew :app:testDebugUnitTest` are green at every commit in this plan. A task that ends red is not finished, and the next task does not start.
 - **Do not bump the toolchain.** Gradle 9.5 · AGP 9.1.1 · Kotlin 2.3.21 · Room 2.8.4 · compileSdk 37 · minSdk 26. Kotlin is held at 2.3.21 because Room's kapt processor reads class metadata only to 2.3.0. Spec §4.2 raises the possibility that removing every `@Entity`/`@Dao` unpins this — **that evaluation is explicitly out of scope here.** Land the schema work first; the Room dependency lines stay declared even once nothing uses them.
-- **`SyncSchema.kt` and `packages/core/sync-schema.mjs` are identical, column for column, in the same order. Verified 2026-08-23. Never diverge them.** Any change to one is a change to the other, plus a vector in `tools/identity/vectors.json`, plus a run of both test suites.
+- **`SyncSchema.kt` and `packages/core/sync-schema.mjs` are identical, column for column, in the same order. Verified 2026-08-23, 16 tables, including the new `record_set.blob_sha`. Never diverge them.** Any change to one is a change to the other, plus a vector in `tools/identity/vectors.json`, plus a run of both test suites.
+- **A column addition never needs a wipe.** `SyncDb.createTables` — in both halves — reads `PRAGMA table_info` and `ALTER TABLE … ADD COLUMN` for anything `CREATE TABLE IF NOT EXISTS` could not add to an existing table. SQLite's `ADD COLUMN` appends, so **column order on disk may differ from `SyncSchema`'s and nothing may depend on disk order** — the content hash reads `syncedCols()`, which is explicitly ordered. No step in this plan may reintroduce "start from an empty database" as the fix for a schema change.
+- **Acceptance is COMPLETENESS per survey, never a sha or fingerprint match.** The test a restore has to pass is `land.mjs:1275`'s: for each survey, INTEGRATED holds when `record_set.blob_sha`'s bytes are on this device, DEEDS when `doc_count = 0` or its blob is held, VF712 when every `vf_scan.blob_sha` is held, IRCMS when every `ircms_order.blob_sha` under its cases is held. **Do not compare `SyncDb.fingerprint(db)` between the phone and the laptop, and do not diff row counts.** Two devices legitimately differ in rows they will never both have; they must not differ in documents.
+- **Marks and `survey_link` are OUT of scope for migration.** Dad re-marks after the cutover, and §2 old-survey curation starts from whatever the laptop's corpus already carries. Nothing in this plan tries to carry a colour mark or a link state across the uninstall, and no step may be blocked on one arriving. They remain user-authored and their write paths remain untouched — this is a scope decision about the *migration*, not a licence to write them from a scraper.
 - **Identity is untouched by this plan.** `npm run verify` passes at every commit, and `probe-tokenizer` still prints **0 fused**. If it does not, you have changed a rule you were not asked to change.
 - **Every read of a synced table carries `deleted = 0`.** Tombstones are rows. A query without that predicate shows dad deleted records.
 - **Every write of a synced row goes through `SyncDb.stamp(...)` then `SyncDb.merge(...)`** over a read-modify-overlay of the existing row. A bare `UPDATE` leaves `content_hash` stale and `updated_at` unmoved: the row then reads as unchanged to `MergeEngine` and either never propagates or silently loses to R2 on the next merge. `FetchFiler.kt:110-125` is the shape to copy.
-- **Deletions are tombstones, never physical, and there is no cascade.** Deleting a place means walking `survey` → `record_set` / `vf_scan` / `entry` / `ircms_case` / `deed_link` and tombstoning each. A physical delete resurrects on the next backfill.
+- **Deletions are tombstones, never physical, and there is no cascade.** SQLite is opened with `PRAGMA foreign_keys = OFF` on both sides precisely so parents tombstone children *explicitly*. The complete child set of a survey is **`record_set`, `vf_scan`, `entry`, `ircms_case`, `survey_alias`, `survey_link` (via `current_survey_uid`), `deed_link`, plus `ircms_order` reached through `ircms_case.uid` and `mark` rows whose `target_uid` is any of those uids**; the complete child set of a place adds **`place_name`** and the surveys under it. Anything left out survives un-tombstoned, is re-exported on the next push, and reappears on the next backfill — which is exactly what "a physical delete resurrects" means, one level up. `deed` / `deed_party` are NOT tombstoned by a survey delete: a deed's identity is `place + office + doc_year + doc_no` and one document legitimately touches several surveys, so only its `deed_link` goes.
 - **`mark` and `survey_link` are user-authored.** No path added by this plan may write them from a scraper, and `importBundle` is always called with `fromScraper = false` — `true` rejects every `mark` row on the wire, which is exactly dad's colour marks.
 - **One device identity: `dad-phone`. No picker, no chooser, no per-device settings.**
 - **The bearer token is never committed.** It reaches the APK only through `BuildConfig`, resolved at build time from `$LAND_TOKEN` or `~/Desktop/projects/land-worker-secrets.txt` (outside the repo). Never log it, never put it in a `.kt` file, never `git add` a file containing it.
@@ -28,7 +40,7 @@
 - **No new HTTP library.** `HttpURLConnection` + `org.json`, matching `web/Updater.kt` and `web/OrderDownloader.kt`. There is no OkHttp, Retrofit or Ktor in this app and none is being added.
 - **Backfill is resumable.** The manifest cursor is persisted after **each object is fully applied**, not per page. A killed restore resumes; it never restarts.
 - **The JVM test tier has no Android runtime, no SQLite and no Robolectric.** `org.json` is on the test classpath explicitly (`build.gradle.kts:118`). So anything that must be tested has to be a *pure function* — put SQL strings, row→model mapping, manifest parsing and progress formatting where a plain JUnit test can reach them, and keep the `SupportSQLiteDatabase` call one line away from the tested part.
-- **English place names may not exist after a pure-R2 restore.** `land.mjs:505-511` reads AnyRoR's dropdown option texts, which are Gujarati, and `SyncParents.scriptOf` files every one of them under `script='gu'`. The visible `Documents/LandRecords/<D>/<T>/<V>` tree and four per-item stores are keyed on the *English* folder name. This is the highest-risk unknown in the plan and **Task 3 Step 6 measures it against the real bundle before anything is deleted.**
+- **English place names may not exist after a pure-R2 restore, so there is exactly ONE function that answers "what is this place's English folder name".** `land.mjs:505-511` reads AnyRoR's dropdown option texts, which are Gujarati, and `SyncParents.scriptOf` files every one of them under `script='gu'`. The visible `Documents/LandRecords/<D>/<T>/<V>` tree and all four per-item stores are keyed on the *English* folder name, and Task 7's projection, Task 8's View/Share pills and Task 10's fetch filer must all derive the **same** string or they will write and read different folders. **Task 3 Step 6 measures the gap against the real bundle, and Task 6 Step 6 pins the answer as `PlaceRow.englishName(level)` — unconditionally, whatever the measurement says.** Every later task calls that one function and never re-derives a folder name inline. Its fallback order is: `script='en'` row → `CascadeData` reverse-lookup by code (districts **15 Anand and 16 Kheda only** — those are the only catalogues shipped) → **the Gujarati name itself**, never a transliteration and never a guess. A place outside 15/16 with no `en` row therefore gets a Gujarati folder that differs from the laptop's, and that is recorded as a known divergence rather than papered over.
 
 ## File Structure
 
@@ -39,14 +51,16 @@ All paths relative to `apps/android/app/src/main/java/com/landrecords/app/` unle
 | `sync/SyncRemote.kt` | **new** — the Worker client: manifest, presign, jobs, download. Pure parsers separated out. |
 | `sync/Backfill.kt` | **new** — the restore engine: manifest walk → `importBundle` + `BlobStore`, with a resumable cursor and observable state. |
 | `data/place/PlaceResolve.kt` | **new** — `placeIdOf` / `resolveCodes` / `resolveCodesBoth`, salvaged out of `LegacyMigration` before it is deleted. |
+| `data/restore/Projection.kt` | **new** — rebuilds `Documents/LandRecords/…` and the four JSON stores from the synced rows + `BlobStore`. Without it a restore has bytes and no documents. |
 | `fetch/IrcmsCaseList.kt` | **new** — `ScrapedCase` + `parseCaseList`, moved out of `ui/fetch/` so the retained driver survives the deletion. |
 | `data/LandQueries.kt` | **new** — every read of the synced tables: SQL constants, row→model mappers, tombstone writers. |
 | `data/sync/DbSignal.kt` | **new** — the generation counter that replaces Room's `InvalidationTracker`. |
+| `data/sync/SyncDb.kt` | `readRows` becomes `internal`; gains `query(db, sql, vararg args)` — the ONE reader that normalises SQLite INTEGER→`Long` / TEXT→`String`. `LandQueries` has no other way to read a row. |
 | `data/db/AppDatabase.kt` | rewritten — Room `@Database` → `SupportSQLiteOpenHelper` at version 1, `onCreate = SyncDb.createTables`. |
 | `data/LandRecordsRepository.kt` | rewritten — 648 lines to ~180; ~300 lines of name-based place-dedup deleted outright. |
 | `ui/settings/SettingsScreen.kt` | gains the "Backfill data" row; loses the Handover row. |
 | `ui/library/*`, `ui/survey/*`, `ui/marked/*`, `ui/nav/AppNav.kt` | re-keyed from `Long` ids to `place`/`survey` uids. |
-| `apps/android/app/build.gradle.kts` | `buildConfig = true` + the `LAND_TOKEN` field; `androidx.sqlite:sqlite-framework`. |
+| `apps/android/app/build.gradle.kts` | `buildConfig = true` + the `LAND_TOKEN` field; `testOptions { unitTests.isReturnDefaultValues = true }`; `androidx.sqlite:sqlite-framework`. |
 | `apps/android/app/src/test/java/com/landrecords/app/sync/*.kt` | JVM tests for every pure function this plan adds. |
 | **deleted** `ui/fetch/` (15 files, 5,031) · `data/sync/LegacyMigration.kt` (377) · `data/sync/MarkBackfill.kt` (98) · `data/storage/HandoverExport.kt` (126) + its test · `data/storage/SeedImporter.kt` (171) · `fetch/FetchBackfill.kt` (98) · `data/db/{Entities,Daos,Converters}.kt` (247) | |
 
@@ -123,7 +137,32 @@ And in `buildFeatures { }`:
 
 `tools/release/release.sh:55` builds on this machine with `(cd apps/android && ./gradlew :app:assembleDebug -Pslim -q)`, so the `$HOME` path resolves and **release.sh needs no change.**
 
-- [ ] **Step 2: Write the failing parser test**
+- [ ] **Step 2: Let JVM tests call `android.util.Log`**
+
+`apps/android/app/build.gradle.kts` has **no `testOptions` block today** — checked, it is not there. The `android.jar` the unit-test tier compiles against is the stub jar: every method throws `RuntimeException("Method … not mocked")` unless it is told otherwise. So the moment any tested function reaches `android.util.Log.w`, the test fails with an error that says nothing about the code under test.
+
+This is not hypothetical for this plan. `parseCaseList` (Task 5) logs from its `catch` block, and Task 5's `malformedInputIsEmpty` drives exactly that path with `"not json"`. `SyncRemote.postJob` and `Backfill.run` log the same way. It goes in here, in the same file and the same commit as `buildConfig`, because it is the earliest point the file is open and because a build-config change discovered three tasks later is a rebuild of everything in between.
+
+In `apps/android/app/build.gradle.kts`, inside `android { }`, after `buildFeatures { }`:
+
+```kotlin
+    testOptions {
+        unitTests {
+            // The unit-test android.jar is a stub: every method throws "not mocked" unless this
+            // is set. Pure functions in this app log through android.util.Log on their failure
+            // paths (parseCaseList's catch, SyncRemote.postJob, Backfill.run), so without this a
+            // test that drives a failure path fails on the LOGGING rather than on the assertion —
+            // and the message names neither. Returning defaults makes Log.w a no-op returning 0.
+            isReturnDefaultValues = true
+        }
+    }
+```
+
+This changes no production behaviour: `isReturnDefaultValues` exists only for the JVM test tier and the instrumented tier is unaffected.
+
+Note what it does *not* buy: it makes stubs return `0`/`null`/`false`, it does not make them work. Anything that needs a real `Context`, real SQLite or a real `Cursor` still cannot be JVM-tested, which is why the Global Constraint about pure functions stands unchanged.
+
+- [ ] **Step 3: Write the failing parser test**
 
 `apps/android/app/src/test/java/com/landrecords/app/sync/SyncRemoteParseTest.kt`:
 
@@ -197,7 +236,7 @@ class SyncRemoteParseTest {
 }
 ```
 
-- [ ] **Step 3: Run to verify it fails**
+- [ ] **Step 4: Run to verify it fails**
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest --tests '*SyncRemoteParseTest'
@@ -205,7 +244,7 @@ cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest -
 
 Expected: FAIL — unresolved reference `SyncRemote`.
 
-- [ ] **Step 4: Write `sync/SyncRemote.kt`**
+- [ ] **Step 5: Write `sync/SyncRemote.kt`**
 
 ```kotlin
 package com.landrecords.app.sync
@@ -380,7 +419,7 @@ object SyncRemote {
 }
 ```
 
-- [ ] **Step 5: Run to verify it passes**
+- [ ] **Step 6: Run to verify it passes**
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest --tests '*SyncRemoteParseTest'; and ./gradlew :app:assembleDebug
@@ -388,7 +427,7 @@ cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest -
 
 Expected: PASS, 4 tests, and a clean APK.
 
-- [ ] **Step 6: Prove the token and the Worker from the laptop**
+- [ ] **Step 7: Prove the token and the Worker from the laptop**
 
 The APK will carry this exact token, so verify it before trusting a phone-side failure.
 
@@ -397,7 +436,7 @@ set -l TOK (grep -oP '^DEVICE_TOKEN_DAD_PHONE=\K.+' ~/Desktop/projects/land-work
 curl -s -H "authorization: Bearer $TOK" 'https://kirtanjain.com/land/manifest?since=0&limit=3'
 ```
 
-Expected: `{"objects":[…],"cursor":N}`. A `401 {"error":"unauthorized"}` means the token is wrong or the device was revoked — fix that here, not in Kotlin. An empty `objects` with `cursor:0` means the laptop has not pushed yet; that is Plan 2's job and does not block Task 2.
+Expected: `{"objects":[…],"cursor":N}` with **real objects** — the laptop has already pushed 204 blobs (54 MB) and one batch, `db/laptop/1.ndjson.gz`, so an empty `objects` array here is a symptom, not the normal state. A `401 {"error":"unauthorized"}` means the token is wrong or the device was revoked — fix that here, not in Kotlin. An empty `objects` with `cursor:0` against a bucket known to be non-empty means the *manifest* is wrong (D1 out of step with R2), and that is a Plan 1 bug to chase before writing any more Kotlin.
 
 Confirm the phone cannot claim (it must be role `client`):
 
@@ -407,7 +446,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "authorization: Bearer $TOK"
 
 Expected: `403`.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```fish
 cd ~/Desktop/projects/irmsc
@@ -427,10 +466,12 @@ git commit -m "feat(app): SyncRemote — land-worker client for manifest, presig
 - Consumes: `SyncRemote` (Task 1), `SyncDb.importBundle`, `BlobStore.exists/putFile`, `SharedPreferences("sync")`.
 - Produces:
   - `Backfill.plan(objects, held: Set<String>): Plan` — **pure**
+  - `Backfill.cursorAfter(objects): Long` — **pure**; where the cursor lands once a whole page is done, computed off the RAW page so a dropped or already-held object still advances it
   - `Backfill.humanBytes(n: Long): String` — **pure**
   - `Backfill.summary(state: State): String` — **pure**
   - `Backfill.state: StateFlow<State>`
   - `Backfill.start(app: Application)` / `suspend fun run(context: Context)`
+  - `Backfill.rerunFromZero(app: Application)` — clears the persisted cursor and replays the whole manifest. **This is the only way the idempotence claim is observable**; see Step 1's `replayReappliesEverything` test and Task 3 Step 5.
 
 - [ ] **Step 1: Write the failing planner test**
 
@@ -496,6 +537,40 @@ class BackfillPlanTest {
     fun dropsUnknownKeys() {
         val plan = Backfill.plan(listOf(obj(1, "secrets/x", "blob")), held = emptySet())
         assertEquals(0, plan.todo.size)
+    }
+
+    /**
+     * `plan()` is only worth having if the walk actually iterates what it returns. The first
+     * draft of Backfill computed `plan(...)`, consumed nothing but `p.skipped`, and then looped
+     * over the RAW page — so the classifier under test was not the code path, and the
+     * `dropsUnknownKeys` guarantee above was decorative: an unknown key would still have been
+     * presigned and fetched. The walk in Step 3 iterates `p.todo`, and this is the assertion
+     * that says so in terms a reader can check against it.
+     */
+    @Test
+    fun todoIsTheIterationSetNotThePage() {
+        val page = listOf(
+            obj(1, "blobs/$shaA", "blob"),
+            obj(2, "secrets/x", "blob"),
+            obj(3, "db/laptop/7.ndjson.gz", "batch"),
+        )
+        val plan = Backfill.plan(page, held = emptySet())
+        assertEquals(listOf(1L, 3L), plan.todo.map { it.seq })
+        // The dropped object still has to advance the cursor, or the walk stalls on it forever.
+        assertEquals(3L, Backfill.cursorAfter(page))
+    }
+
+    /**
+     * The Worker answers `cursor == since` when nothing is new (routes/land.ts:99) — an empty
+     * `objects` array is NOT the terminator on its own, and a page that classifies to an empty
+     * `todo` is not the terminator either. Only an unmoved cursor is.
+     */
+    @Test
+    fun aFullyFilteredPageIsNotTheEnd() {
+        val page = listOf(obj(9, "secrets/x", "blob"))
+        val plan = Backfill.plan(page, held = emptySet())
+        assertEquals(0, plan.todo.size)
+        assertEquals(9L, Backfill.cursorAfter(page))
     }
 
     @Test
@@ -595,6 +670,18 @@ object Backfill {
         return Plan(todo, blobs, batches, skipped)
     }
 
+    /**
+     * Where the cursor lands once this page is fully processed.
+     *
+     * Computed off the RAW page, not off `plan.todo`: an object that was skipped (already held)
+     * or dropped (a key namespace we do not own) still has to advance the cursor. Leaving it
+     * behind would make a page whose LAST object is skippable replay for ever — the manifest
+     * would keep returning it, the walk would keep classifying it away, and the cursor would
+     * never move past it.
+     */
+    fun cursorAfter(objects: List<SyncRemote.ManifestObject>): Long =
+        objects.maxOfOrNull { it.seq } ?: 0L
+
     fun humanBytes(n: Long): String = when {
         n >= 1L shl 30 -> String.format(java.util.Locale.US, "%.1f GB", n.toDouble() / (1L shl 30))
         n >= 1L shl 20 -> "${n / (1L shl 20)} MB"
@@ -623,6 +710,26 @@ object Backfill {
         scope.launch { run(app) }
     }
 
+    /**
+     * Replay the whole manifest from `seq 0`.
+     *
+     * The ordinary re-run cannot prove idempotence: the cursor is persisted, so a second tap
+     * asks for `since = <the end>`, gets nothing back, applies nothing, and reports NOOP because
+     * it did no work — which is not the same claim at all. Clearing the cursor first makes the
+     * second run re-download every batch and re-merge every row, and THAT is where "every action
+     * is NOOP" means `content_hash` is stable across the wire.
+     *
+     * Blobs are still skipped on the replay (BlobStore already holds them), so this costs one
+     * pass over the batches — a few MB — not the 54 MB of blobs. It is a diagnostic, and Task 3
+     * puts it behind a long-press rather than the main row.
+     */
+    fun rerunFromZero(app: Application) {
+        scope.launch {
+            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong(KEY_CURSOR, 0L).apply()
+            run(app)
+        }
+    }
+
     suspend fun run(context: Context) {
         if (!gate.tryLock()) return // one restore at a time; a second tap is a no-op
         try {
@@ -640,22 +747,23 @@ object Backfill {
 
             while (true) {
                 val page = SyncRemote.manifest(cursor)
-                // The Worker returns cursor == since when nothing is new. That, not an empty
-                // array, is the terminator.
-                if (page.cursor == cursor && page.objects.isEmpty()) break
+                // The Worker returns cursor == since when nothing is new. THAT is the
+                // terminator — not an empty `objects` array, and not an empty `todo`.
+                // A page can legitimately classify to nothing (every blob already held) and
+                // still be followed by a page that has work in it.
+                if (page.cursor <= cursor) break
 
                 val held = page.objects.mapNotNull { SyncRemote.shaOfBlobKey(it.key) }
                     .filter { BlobStore.exists(context, it) }.toSet()
                 val p = plan(page.objects, held)
                 s = s.copy(blobsSkipped = s.blobsSkipped + p.skipped)
 
-                for (o in page.objects) {
+                // Iterate the PLAN, not the page. The classifier is the thing under test in
+                // BackfillPlanTest; looping over `page.objects` here and re-deriving the
+                // decision inline would mean the tested planner is not the code path, and an
+                // unknown key namespace would still be presigned and downloaded.
+                for (o in p.todo) {
                     val sha = SyncRemote.shaOfBlobKey(o.key)
-                    if (sha != null && sha in held) {
-                        cursor = o.seq
-                        prefs.edit().putLong(KEY_CURSOR, cursor).apply()
-                        continue
-                    }
                     when {
                         sha != null -> {
                             s = s.copy(phase = Phase.BLOBS)
@@ -692,7 +800,16 @@ object Backfill {
                     s = s.copy(objectsSeen = s.objectsSeen + 1, cursor = cursor)
                     _state.value = s
                 }
-                if (page.objects.isEmpty()) break
+
+                // Everything the plan skipped or dropped is also behind us now. Advancing to the
+                // end of the page here is what stops a page whose last object is already held
+                // from replaying for ever. It is a single explicit advance, at a point where the
+                // whole page has been applied — never a per-object shortcut that would let a
+                // kill between objects lose work.
+                cursor = maxOf(cursor, cursorAfter(page.objects), page.cursor)
+                prefs.edit().putLong(KEY_CURSOR, cursor).apply()
+                s = s.copy(cursor = cursor)
+                _state.value = s
             }
             _state.value = s.copy(running = false, phase = Phase.DONE)
         } catch (e: Exception) {
@@ -719,7 +836,7 @@ object Backfill {
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest; and ./gradlew :app:assembleDebug
 ```
 
-Expected: PASS — the 5 new tests plus every pre-existing one (`IdentityVectorsTest`, `CascadeMatchTest`, `MergeEngineVectorsTest`, `OldSurveyMatcherTest`, `FetchPacerTest`, `HandoverExportTest`).
+Expected: PASS — the 7 new tests plus every pre-existing one (`IdentityVectorsTest`, `CascadeMatchTest`, `MergeEngineVectorsTest`, `OldSurveyMatcherTest`, `FetchPacerTest`, `HandoverExportTest`).
 
 - [ ] **Step 5: Commit**
 
@@ -814,7 +931,11 @@ and directly under the `backup` `NavRow` (the model at lines 128-144):
             )
 ```
 
-and a result dialog modelled on the Updater dialog (lines 225-259), `containerColor = Land.colors.surface`, showing `Backfill.summary(backfill)` plus the `NOOP` count — a re-run that reports all-NOOP is the proof that the restore is idempotent.
+and a result dialog modelled on the Updater dialog (lines 225-259), `containerColor = Land.colors.surface`, showing `Backfill.summary(backfill)` plus the `NOOP` count.
+
+Give the row a **long-press** that calls `Backfill.rerunFromZero(app)` behind a confirm ("Replay everything from the start?"). This is the only gesture that can produce the all-NOOP proof — an ordinary second tap resumes from the persisted cursor, is handed nothing by the Worker, applies nothing, and would report NOOP because it did no work rather than because the merge is stable. It is a diagnostic, so it is a long-press and not a second visible row: dad never needs it, and the one person who does knows where it is.
+
+**One device identity.** There is no device picker, no chooser and no per-device setting anywhere in this UI. The APK is built for `dad-phone` and `BuildConfig.LAND_DEVICE` is the whole of that decision.
 
 **A failure keeps its partial progress and the row stays tappable**: the persisted cursor makes a retry a resume, so "try again" is cheap and correct.
 
@@ -828,9 +949,25 @@ adb logcat -c; and adb logcat -s LR
 
 Tap Settings → Backfill data. Watch for `backfill failed:` lines. The row's sub-line is the live progress; the dialog is the result.
 
-- [ ] **Step 5: Verify idempotence**
+- [ ] **Step 5: Verify idempotence — and make it observable**
 
-Tap it a second time. Expected: it finishes almost instantly, `blobsDownloaded` is 0 (every sha already in `BlobStore`), and every row action is `NOOP`. If a second run inserts or updates rows, `content_hash` is not stable across the wire and **stop** — that is a merge bug, not a UI bug.
+Tap it a second time first. Expected: it finishes instantly and does **nothing** — the persisted cursor is already at the end of the manifest, the Worker answers `cursor == since`, and the walk breaks on the first page. That is the resumability check, and it is all a plain second tap can ever prove.
+
+It is **not** the idempotence check, and the first draft of this plan claimed it was. A run that applies no objects reports every action as NOOP trivially; the interesting claim is that re-applying the *same bytes* to a database that already holds them decides NOOP, which is what says `content_hash` is stable across the wire.
+
+So drive the replay path:
+
+```fish
+adb shell run-as com.landrecords.app cat shared_prefs/sync.xml   # note manifest_cursor
+```
+
+Long-press Settings → Backfill data → confirm the replay. Expected:
+
+- every batch is re-downloaded and re-imported (`batchesApplied` returns to its first-run number),
+- `blobsDownloaded` is **0** and `blobsSkipped` is the full blob count — every sha is already in `BlobStore`, which is what makes the replay cheap,
+- **every row action is `NOOP`**: zero INSERT, zero UPDATE.
+
+If the replay inserts or updates a single row, `content_hash` is not stable across the wire and **stop here**. That is a merge-layer bug — a column that round-trips through JSON as a different type, or a null/empty-string confusion — and it will corrupt dad's corpus quietly rather than loudly. It is not a UI bug and it is not something to work around in `Backfill`.
 
 - [ ] **Step 6: Measure the English-name gap — the plan's highest-risk unknown**
 
@@ -843,10 +980,18 @@ sqlite3 land.db "SELECT script, COUNT(*) FROM place_name WHERE deleted = 0 GROUP
 sqlite3 land.db "SELECT place_id, script, source, name FROM place_name WHERE deleted = 0 ORDER BY place_id LIMIT 20;"
 ```
 
-Record the answer in this file before continuing. It decides Task 6 Step 5:
+Also count how many places fall outside the two districts whose catalogues ship in the APK:
 
-- **If `en` rows exist** for every place: `LandQueries` reads them directly and the visible-tree projection is unchanged.
-- **If they do not**: the English folder name must be recovered by reverse-lookup through `ui/property/CascadeData.kt` (`districts()` → 34, `talukasFor(ctx, code)`, `villagesFor(ctx, d, t)` → `GeoItem.en`), which ships assets for **district 15 (Anand) and 16 (Kheda) only**. Any other district would render an English path from a Gujarati name — so the fallback must be *the Gujarati name*, not a transliteration, and the `Documents/LandRecords` folder for such a place will differ from the laptop's. Note it; do not silently guess.
+```fish
+sqlite3 land.db "SELECT substr(uid, 4, 2) AS district, COUNT(*) FROM place WHERE deleted = 0 GROUP BY 1;"
+```
+
+Record both answers in this file before continuing. **They do not change *whether* `PlaceRow.englishName(level)` exists — Task 6 Step 6 writes it either way — they change what it will actually return**, which is what Task 7's projection paths and Task 8's View/Share pills depend on:
+
+- **If `en` rows exist** for every place: `englishName` returns them and the visible tree matches the laptop's exactly.
+- **If they do not**: `englishName` falls back to a reverse-lookup through `ui/property/CascadeData.kt` (`districts()` → 34, `talukasFor(ctx, code)`, `villagesFor(ctx, d, t)` → `GeoItem.en`), which ships assets for **district 15 (Anand) and 16 (Kheda) only**. Anything outside 15/16 falls back to **the Gujarati name**, never a transliteration and never a guess — so the `Documents/LandRecords` folder for such a place will differ from the laptop's. That is a known, written-down divergence, not a bug to hide: write the district counts here so the next reader knows how many places it affects.
+
+Either way, **nothing else in this plan may derive a folder name.** One function, one answer.
 
 - [ ] **Step 7: Commit**
 
@@ -1041,14 +1186,25 @@ Change these to call `PlaceResolve` directly, so nothing retained imports `Legac
 - `fetch/FetchBackfill.kt:53`, `:90`
 - `data/sync/SyncParents.kt:92` (`resolveCodesBoth`)
 
-Each still has a `PropertyEntity` in hand at this point, so the call site becomes `PlaceResolve.placeIdOf(context, p.district, p.taluka, p.village, p.districtGu, p.talukaGu, p.villageGu)`. Confirm nothing retained is left:
+Each still has a `PropertyEntity` in hand at this point, so the call site becomes `PlaceResolve.placeIdOf(context, p.district, p.taluka, p.village, p.districtGu, p.talukaGu, p.villageGu)`.
+
+**Two more references are documentation, not code, and they break just as loudly.** KDoc `[…]` links resolve at compile time and become dangling the moment the class is deleted:
+
+- `data/sync/SyncParents.kt:80` — `…the ONE resolver every other resolver uses (see [LegacyMigration.placeIdOf])` → `[PlaceResolve.placeIdOf]`
+- `fetch/FetchFiler.kt:70` — `/** Delegates to the ONE resolver — see [LegacyMigration.placeIdOf]. */` → `[PlaceResolve.placeIdOf]`
+
+`SyncParents.kt:13` also names `[LegacyMigration]` in its class doc, as the thing that "runs once at upgrade". That sentence stops being true in Task 11 rather than here, so leave the prose alone for now and rewrite it there — but note that it is the third dangling link waiting to happen.
+
+Confirm nothing retained is left:
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android/app/src/main/java/com/landrecords/app
-grep -rn "LegacyMigration\." --include='*.kt' . | grep -v '^./data/sync/LegacyMigration.kt' | grep -v '^./ui/fetch/'
+grep -rn "LegacyMigration" --include='*.kt' . | grep -v '^./data/sync/LegacyMigration.kt' | grep -v '^./ui/fetch/'
 ```
 
-Expected: only `MainActivity.kt` (`backup`/`run`, deleted in Task 11) and `data/sync/MarkBackfill.kt` (deleted in Task 10).
+Grep for the bare name, not `LegacyMigration\.` — the dotted form is what hid the two KDoc links in the first draft, and it would hide `SyncParents.kt:13` too.
+
+Expected after this step: `MainActivity.kt` (`backup`/`run`, unwired in Task 11), `data/sync/MarkBackfill.kt` (deleted in Task 11) and `data/sync/SyncParents.kt:13` (the prose link, rewritten in Task 11). Nothing else.
 
 - [ ] **Step 6: Run tests and build**
 
@@ -1122,6 +1278,13 @@ class IrcmsCaseListTest {
         assertEquals(1, cases.size)
     }
 
+    /**
+     * The failure path logs before it returns, and the unit-test `android.jar` is a stub whose
+     * `Log.w` throws "not mocked" unless the build says otherwise. Task 1 Step 2 put
+     * `testOptions { unitTests.isReturnDefaultValues = true }` in build.gradle.kts for exactly
+     * this test — without it this fails on the LOGGING, with a message that names neither the
+     * function nor the assertion.
+     */
     @Test
     fun malformedInputIsEmpty() {
         assertEquals("" to emptyList<ScrapedCase>(), parseCaseList("not json"))
@@ -1180,11 +1343,13 @@ The unstated cost the spec does not mention is here: **reactivity dies with Room
 - Test: `apps/android/app/src/test/java/com/landrecords/app/data/LandQueriesTest.kt`
 
 **Interfaces:**
-- Consumes: `SyncSchema`, `SyncDb`, `MergeEngine`, `Identity`, `PlaceResolve` (Task 4).
+- Consumes: `SyncSchema`, `SyncDb`, `MergeEngine`, `Identity`, `PlaceResolve` (Task 4), `CascadeData`.
 - Produces:
+  - `SyncDb.readRows` becomes `internal`; **new** `SyncDb.query(db, sql, vararg args): List<Map<String, Any?>>`
   - `DbSignal.generation: StateFlow<Long>` / `DbSignal.tick()`
-  - `LandQueries.PLACES / SURVEYS_IN / SURVEY_BY_UID / RECORD_SETS / SURVEY_CARDS / MARKED` — SQL constants
-  - `LandQueries.toPlace(row) : PlaceRow`, `toSurvey(row)`, `toRecordSet(row)`, `foldCards(rows)` — **pure**
+  - `LandQueries.PLACES / PLACE_BY_ID / SURVEYS_IN / SURVEY_BY_UID / RECORD_SETS / SURVEY_CARDS / MARKED` — SQL constants
+  - `LandQueries.toPlace(row) : PlaceRow`, `toSurvey(row)`, `toRecordSet(row)`, `toMarked(row)`, `foldCards(rows)` — **pure**
+  - `PlaceRow.englishName(context, level)` — the ONE folder-name answer (Global Constraints)
   - `LandWrites.tombstoneSurvey(db, surveyUid)` / `tombstonePlace(db, placeId)`
   - New repository methods, additive: `observePlaces()`, `observeSurveyCards()`, `observeSurveysIn(placeId)`, `observeSurveyRow(uid)`, `observeRecordSets(surveyUid)`, `observeMarkedRows()`, `setMarkOn(targetUid, color)`, `deleteSurveyUid(uid)`, `deletePlaceId(id)`
 
@@ -1273,7 +1438,40 @@ cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest -
 
 Expected: FAIL — unresolved reference `LandQueries`.
 
-- [ ] **Step 3: Write `data/sync/DbSignal.kt` and tick it inside `SyncDb`**
+- [ ] **Step 3: Open the one row reader — `SyncDb.query`**
+
+Everything in Step 6 is a hand-written `SELECT`, and there is currently **no way for anything outside `SyncDb` to run one and get rows back**. `SyncDb.readRows` (`SyncDb.kt:62`) is `private`. It is also the only reader in the app that does the type normalisation the mappers assume: it walks the `Cursor`, reads `FIELD_TYPE_INTEGER` as `Long` and everything else as `String`, and writes SQL `NULL` as Kotlin `null`. `rowsByUid` and `allRows` are its only two public wrappers, and both are `SELECT *` on one table by uid — neither can express a join, a `GROUP BY` or a `LEFT JOIN … AND deleted = 0`.
+
+Re-implementing that cursor walk inside `LandQueries` would be the second implementation of the rule that `doc_count` is a `Long` and not an `Int`, and the mappers (`(r[c] as? Number)?.toInt()`) are written against exactly one such rule. So widen the existing one instead:
+
+In `data/sync/SyncDb.kt`, change the visibility and add the public entry point beside it:
+
+```kotlin
+    internal fun readRows(db: SupportSQLiteDatabase, sql: String, args: Array<Any?> = emptyArray()): List<Map<String, Any?>> {
+```
+
+```kotlin
+    /**
+     * Run one read against the synced tables and get normalised rows back.
+     *
+     * The ONE reader. SQLite is dynamically typed and the Cursor API makes you ask; getting that
+     * wrong is not a crash, it is a `doc_count` that arrives as the string "3" and folds into a
+     * card as 0. [readRows] already encodes the answer (INTEGER→Long, everything else→String,
+     * NULL→null) and every mapper in LandQueries is written against it, so this exposes that one
+     * implementation rather than starting a second.
+     *
+     * Callers pass whole SQL because these are hand-written joins over a schema Room no longer
+     * describes; the SQL itself lives in LandQueries as named constants so it can be asserted on
+     * in a JVM test (LandQueriesTest.everyQueryFiltersTombstones), which is the only tier that
+     * can check it at all.
+     */
+    fun query(db: SupportSQLiteDatabase, sql: String, vararg args: Any?): List<Map<String, Any?>> =
+        readRows(db, sql, arrayOf(*args))
+```
+
+`internal` rather than `public` for `readRows`: the module keeps its one reader, and nothing outside it can hand raw SQL to the private walk by accident.
+
+- [ ] **Step 4: Write `data/sync/DbSignal.kt` and tick it inside `SyncDb`**
 
 ```kotlin
 package com.landrecords.app.data.sync
@@ -1314,7 +1512,7 @@ and in `SyncDb.importBundle`, after `db.endTransaction()`:
         DbSignal.tick()
 ```
 
-- [ ] **Step 4: Add the foreign-key indexes, on BOTH sides**
+- [ ] **Step 5: Add the foreign-key indexes, on BOTH sides**
 
 `SyncDb.createTables` currently creates only `<table>_updated`. The new reads join on `survey.place_id`, `record_set.survey_uid`, `place_name.place_id` and `mark.target_uid` — all unindexed full scans today. Indexes are not schema *content* and do not affect `content_hash`, but the two implementations must stay identical, so add them in both files.
 
@@ -1337,16 +1535,18 @@ In `apps/android/.../data/sync/SyncDb.kt`, inside `createTables`, after the `_up
 
 and the same eight, as `db.exec(...)`, at the end of `createTables` in `packages/core/sync-db.mjs:34-41`.
 
-- [ ] **Step 5: Write `data/LandQueries.kt`**
+- [ ] **Step 6: Write `data/LandQueries.kt`**
 
 ```kotlin
 package com.landrecords.app.data
 
+import android.content.Context
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.landrecords.app.data.identity.Identity
 import com.landrecords.app.data.model.RecordType
 import com.landrecords.app.data.sync.MergeEngine
 import com.landrecords.app.data.sync.SyncDb
+import com.landrecords.app.ui.property.CascadeData
 
 /** A place, with whichever names the corpus actually carries. Identity is [placeId], a code triple. */
 data class PlaceRow(
@@ -1358,6 +1558,47 @@ data class PlaceRow(
 ) {
     // "Gujarat" has no equivalent column in the synced schema. It is a constant, so it is one here.
     val state: String get() = "Gujarat"
+
+    enum class Level { DISTRICT, TALUKA, VILLAGE }
+
+    /**
+     * **The** folder name for this place at [level] — the string `Documents/LandRecords/…` and
+     * all four per-item stores are keyed on.
+     *
+     * There is exactly one of these functions, for the same reason there is exactly one
+     * `placeIdOf`: the projection writes the folder, Survey Detail's View/Share pill stats it,
+     * and the fetch filer writes into it. Two derivations that disagree do not fail — they write
+     * one folder and read another, and dad sees a survey with no documents.
+     *
+     * Order:
+     *  1. the `script='en'` place_name row, when the corpus carries one;
+     *  2. a reverse-lookup through the bundled CascadeData catalogue by CODE — which ships
+     *     assets for district 15 (Anand) and 16 (Kheda) ONLY;
+     *  3. the Gujarati name itself.
+     *
+     * Step 3 is deliberate and is never a transliteration. A place outside 15/16 with no `en`
+     * row gets a Gujarati folder that will not match the laptop's English one — a divergence
+     * this plan records (Task 3 Step 6) rather than guesses its way past. Inventing "Bhalej"
+     * from "ભાલેજ" is exactly the kind of made-up land data CLAUDE.md forbids.
+     */
+    fun englishName(context: Context, level: Level): String {
+        val (en, gu, code) = when (level) {
+            Level.DISTRICT -> Triple(districtEn, districtGu, districtCode)
+            Level.TALUKA -> Triple(talukaEn, talukaGu, talukaCode)
+            Level.VILLAGE -> Triple(villageEn, villageGu, villageCode)
+        }
+        en?.takeIf { it.isNotBlank() }?.let { return it }
+        if (code != null) {
+            val hit = when (level) {
+                Level.DISTRICT -> CascadeData.districts(context).firstOrNull { it.code == code }
+                Level.TALUKA -> districtCode?.let { d -> CascadeData.talukasFor(context, d).orEmpty().firstOrNull { it.code == code } }
+                Level.VILLAGE -> if (districtCode != null && talukaCode != null)
+                    CascadeData.villagesFor(context, districtCode, talukaCode).orEmpty().firstOrNull { it.code == code } else null
+            }
+            hit?.en?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return gu.orEmpty()
+    }
 }
 
 data class SurveyRow(
@@ -1367,7 +1608,16 @@ data class SurveyRow(
 
 data class RecordSetRow(
     val uid: String, val surveyUid: String, val type: RecordType, val docCount: Int,
-    val asOf: String?, val mark: String?,
+    val asOf: String?,
+    /**
+     * The captured page this record set was parsed from — the column added to both schema
+     * mirrors on 2026-08-23. For INTEGRATED and DEEDS the laptop writes the HTML blob's sha here
+     * (`land.mjs:918-920`); for VF712 and IRCMS it is null and the documents hang off
+     * `vf_scan.blob_sha` / `ircms_order.blob_sha` instead. It is what lets Task 7 turn bytes
+     * back into a viewable document, and what the completeness gate reads.
+     */
+    val blobSha: String?,
+    val mark: String?,
 )
 
 data class SurveyCard(val survey: SurveyRow, val counts: Map<RecordType, Int>)
@@ -1412,6 +1662,9 @@ object LandQueries {
          WHERE r.survey_uid = ? AND r.deleted = 0
     """.trimIndent()
 
+    /** PLACES narrowed to one place. Same projection, so [toPlace] maps both. */
+    val PLACE_BY_ID = PLACES.replace("WHERE p.deleted = 0", "WHERE p.uid = ? AND p.deleted = 0")
+
     val SURVEY_CARDS = """
         SELECT s.uid, s.place_id, s.token, s.survey_no, s.area, s.assessment, s.tenure, s.land_use, s.as_of,
                r.record_type, r.doc_count
@@ -1431,8 +1684,9 @@ object LandQueries {
     """.trimIndent()
 
     val ALL = mapOf(
-        "PLACES" to PLACES, "SURVEYS_IN" to SURVEYS_IN, "SURVEY_BY_UID" to SURVEY_BY_UID,
-        "RECORD_SETS" to RECORD_SETS, "SURVEY_CARDS" to SURVEY_CARDS, "MARKED" to MARKED,
+        "PLACES" to PLACES, "PLACE_BY_ID" to PLACE_BY_ID, "SURVEYS_IN" to SURVEYS_IN,
+        "SURVEY_BY_UID" to SURVEY_BY_UID, "RECORD_SETS" to RECORD_SETS,
+        "SURVEY_CARDS" to SURVEY_CARDS, "MARKED" to MARKED,
     )
 
     // ---- pure mappers ----------------------------------------------------
@@ -1458,7 +1712,22 @@ object LandQueries {
     fun toRecordSet(r: Map<String, Any?>) = RecordSetRow(
         uid = r["uid"] as String, surveyUid = s(r, "survey_uid").orEmpty(),
         type = RecordType.valueOf(s(r, "record_type") ?: "INTEGRATED"),
-        docCount = i(r, "doc_count"), asOf = s(r, "as_of"), mark = s(r, "mark"),
+        docCount = i(r, "doc_count"), asOf = s(r, "as_of"),
+        blobSha = s(r, "blob_sha"), mark = s(r, "mark"),
+    )
+
+    /**
+     * One row of [MARKED]. Split out because `Handle` (Task 9) is keyed on the target uid and
+     * nothing else — a mark is polymorphic over record_set / ircms_case / vf_scan / entry, so
+     * the uid is the only field every kind shares.
+     */
+    fun toMarked(r: Map<String, Any?>) = MarkedRow(
+        targetUid = r["target_uid"] as String,
+        color = s(r, "color").orEmpty(),
+        type = runCatching { RecordType.valueOf(s(r, "record_type") ?: "") }.getOrDefault(RecordType.INTEGRATED),
+        surveyNo = s(r, "survey_no").orEmpty(),
+        token = s(r, "token").orEmpty(),
+        placeId = s(r, "place_id").orEmpty(),
     )
 
     /** Collapse the SURVEY_CARDS join back into one card per survey. Order is preserved. */
@@ -1476,41 +1745,111 @@ object LandQueries {
 }
 
 /**
- * Deletions, as tombstones (CLAUDE.md). There is NO cascade in this schema — deleting a place
- * means walking its surveys and tombstoning each child table by hand. A direct port of the old
- * physical delete resurrects everything on the next backfill.
+ * Deletions, as tombstones (CLAUDE.md). There is NO cascade in this schema — both halves open
+ * SQLite with `PRAGMA foreign_keys = OFF` precisely so parents tombstone children explicitly —
+ * so deleting a place means walking every child table by hand.
+ *
+ * **A child left out of this walk is not a cosmetic miss.** It survives un-tombstoned, it is
+ * still `deleted = 0`, so the next `exportBundle` pushes it, the next backfill imports it, and
+ * the row dad deleted is back. The first draft of this file walked five tables and missed five
+ * more; those five would have resurrected on the first sync after a delete, and the failure
+ * would have looked like the merge engine misbehaving rather than like an incomplete list.
  */
 object LandWrites {
 
-    private val CHILDREN = listOf("record_set", "vf_scan", "entry", "ircms_case", "deed_link")
+    /**
+     * Children reachable directly by `survey_uid`. `survey_link` is here under its own column
+     * name — a link whose current survey is gone is not knowledge any more, it is a dangling
+     * reference. `deed_link` goes; `deed` and `deed_party` do NOT: a deed's identity is
+     * place + office + doc_year + doc_no, one document legitimately touches several surveys
+     * (confirmed at Bhalej 174/પૈકી1), and tombstoning it would delete another survey's record.
+     */
+    private val SURVEY_CHILDREN = listOf(
+        "record_set" to "survey_uid",
+        "vf_scan" to "survey_uid",
+        "entry" to "survey_uid",
+        "ircms_case" to "survey_uid",
+        "survey_alias" to "survey_uid",
+        "survey_link" to "current_survey_uid",
+        "deed_link" to "survey_uid",
+    )
+
+    private fun live(row: Map<String, Any?>) = (row["deleted"] as? Number)?.toInt() != 1
+
+    private fun tomb(db: SupportSQLiteDatabase, table: String, rows: List<Map<String, Any?>>) {
+        if (rows.isEmpty()) return
+        val now = System.currentTimeMillis()
+        // maxUpdatedAt is read per BATCH, not per row: nextUpdatedAt is max(now, localMax + 1),
+        // so re-reading it inside the loop would be N queries for the same answer.
+        val max = SyncDb.maxUpdatedAt(db)
+        SyncDb.upsertAll(db, table, rows.map { MergeEngine.tombstone(table, it, now, max) })
+    }
+
+    /**
+     * Every `mark` whose target is one of [uids].
+     *
+     * `mark` is user-authored and CLAUDE.md says scrapers may never write it. This is not a
+     * scraper: it is dad deleting the thing the mark points at, and a mark on a deleted record
+     * is not knowledge worth keeping — it is a row that will re-export for ever and re-appear on
+     * the next backfill pointing at nothing. It is still written the same way as every other
+     * user-authored change: through the merge layer, as a tombstone, never as a DELETE.
+     */
+    private fun tombstoneMarksFor(db: SupportSQLiteDatabase, uids: Set<String>) {
+        if (uids.isEmpty()) return
+        tomb(db, "mark", SyncDb.allRows(db, "mark").filter { live(it) && it["target_uid"] in uids })
+    }
 
     fun tombstoneSurvey(db: SupportSQLiteDatabase, surveyUid: String) {
-        val now = System.currentTimeMillis()
-        for (table in CHILDREN) {
-            val rows = SyncDb.allRows(db, table).filter { it["survey_uid"] == surveyUid && (it["deleted"] as? Number)?.toInt() != 1 }
-            if (rows.isEmpty()) continue
-            SyncDb.upsertAll(db, table, rows.map { MergeEngine.tombstone(table, it, now, SyncDb.maxUpdatedAt(db)) })
+        // Collect first, tombstone after: `mark` and `ircms_order` are reached through the uids
+        // of rows we are about to tombstone, so reading them afterwards would find nothing.
+        val touched = HashSet<String>()
+        touched.add(surveyUid)
+
+        for ((table, col) in SURVEY_CHILDREN) {
+            val rows = SyncDb.allRows(db, table).filter { live(it) && it[col] == surveyUid }
+            rows.forEach { touched.add(it["uid"] as String) }
+            // ircms_order hangs off ircms_case.uid, not off survey_uid — the one child in this
+            // schema that is two hops from a survey. Walk it while we still hold the case uids.
+            if (table == "ircms_case" && rows.isNotEmpty()) {
+                val caseUids = rows.map { it["uid"] as String }.toSet()
+                val orders = SyncDb.allRows(db, "ircms_order").filter { live(it) && it["case_uid"] in caseUids }
+                orders.forEach { touched.add(it["uid"] as String) }
+                tomb(db, "ircms_order", orders)
+            }
+            tomb(db, table, rows)
         }
-        SyncDb.rowsByUid(db, "survey", listOf(surveyUid))[surveyUid]?.let {
-            SyncDb.upsertAll(db, "survey", listOf(MergeEngine.tombstone("survey", it, now, SyncDb.maxUpdatedAt(db))))
+
+        SyncDb.rowsByUid(db, "survey", listOf(surveyUid))[surveyUid]?.takeIf(::live)?.let {
+            tomb(db, "survey", listOf(it))
         }
+        tombstoneMarksFor(db, touched)
     }
 
     fun tombstonePlace(db: SupportSQLiteDatabase, placeId: String) {
-        for (row in SyncDb.allRows(db, "survey").filter { it["place_id"] == placeId }) {
+        for (row in SyncDb.allRows(db, "survey").filter { live(it) && it["place_id"] == placeId }) {
             tombstoneSurvey(db, row["uid"] as String)
         }
-        val now = System.currentTimeMillis()
-        SyncDb.rowsByUid(db, "place", listOf(placeId))[placeId]?.let {
-            SyncDb.upsertAll(db, "place", listOf(MergeEngine.tombstone("place", it, now, SyncDb.maxUpdatedAt(db))))
+        // place_name is a child of place and was missing from the first draft: without this the
+        // village keeps its names, they re-export, and the next backfill re-creates a named place
+        // with no surveys under it — a ghost village card.
+        tomb(db, "place_name", SyncDb.allRows(db, "place_name").filter { live(it) && it["place_id"] == placeId })
+        SyncDb.rowsByUid(db, "place", listOf(placeId))[placeId]?.takeIf(::live)?.let {
+            tomb(db, "place", listOf(it))
         }
+        // place_merge rows pointing at this place are deliberately LEFT: they are the record that
+        // a provisional id resolved here, and they are what stops the same provisional id being
+        // re-resolved somewhere else. A merge record outlives the row it merged.
     }
 }
 ```
 
-If Task 3 Step 6 found **no** `script='en'` rows, add here a `PlaceRow.englishName(level)` that falls back through `CascadeData` by code and then to the Gujarati name — never to a transliteration, and never to a guess for a district outside 15/16.
+**`deed` orphans are a known, accepted leftover.** Tombstoning every `deed_link` for a survey can leave a `deed` whose last link is gone. Walking that back would mean counting a deed's remaining live links, and a deed that is genuinely shared is the common case — so the cheap version is wrong and the correct version is a query per deed. It is left as a real orphan, it costs one row, and it is invisible in the UI because Deeds is read through `deed_link`. Written down so it is a decision rather than an oversight.
 
-- [ ] **Step 6: Add the repository methods, additively**
+`PlaceRow.englishName` is the one function Task 3 Step 6's measurement feeds. It is written **whatever that measurement said** — if `en` rows exist it returns them on the first branch and the rest is dead weight that costs nothing; if they do not, the fallback is already in place. What the measurement changes is only the expectation you carry into Task 7's smoke test: whether the restored folder names match the laptop's, or whether the places outside districts 15/16 are Gujarati-named.
+
+It takes a `Context` (CascadeData reads bundled assets), so it is **not** JVM-testable and there is deliberately no test for it here — the assertion that matters is the end-to-end one in Task 7 Step 6, where a real device's `Documents/LandRecords` tree is listed and compared against the laptop's.
+
+- [ ] **Step 7: Add the repository methods, additively**
 
 In `LandRecordsRepository`, keep every existing member and add:
 
@@ -1526,16 +1865,28 @@ In `LandRecordsRepository`, keep every existing member and add:
     private fun <T> reactive(read: suspend () -> T): Flow<T> =
         DbSignal.generation.map { read() }.flowOn(Dispatchers.IO).conflate()
 
-    fun observePlaces(): Flow<List<PlaceRow>> = reactive { query(LandQueries.PLACES).map(LandQueries::toPlace) }
-    fun observeSurveyCards(): Flow<List<SurveyCard>> = reactive { LandQueries.foldCards(query(LandQueries.SURVEY_CARDS)) }
-    fun observeSurveysIn(placeId: String): Flow<List<SurveyRow>> = reactive { query(LandQueries.SURVEYS_IN, placeId).map(LandQueries::toSurvey) }
-    fun observeSurveyRow(uid: String): Flow<SurveyRow?> = reactive { query(LandQueries.SURVEY_BY_UID, uid).firstOrNull()?.let(LandQueries::toSurvey) }
-    fun observeRecordSets(surveyUid: String): Flow<List<RecordSetRow>> = reactive { query(LandQueries.RECORD_SETS, surveyUid).map(LandQueries::toRecordSet) }
-    fun observeMarkedRows(): Flow<List<MarkedRow>> = reactive { query(LandQueries.MARKED).map(::toMarked) }
+    /**
+     * Every read goes through SyncDb.query — the ONE row reader (Step 3). There is no second
+     * cursor walk in this file, and adding one would be a second answer to "is doc_count a Long".
+     */
+    fun observePlaces(): Flow<List<PlaceRow>> = reactive { SyncDb.query(sql, LandQueries.PLACES).map(LandQueries::toPlace) }
+    fun observeSurveyCards(): Flow<List<SurveyCard>> = reactive { LandQueries.foldCards(SyncDb.query(sql, LandQueries.SURVEY_CARDS)) }
+    fun observeSurveysIn(placeId: String): Flow<List<SurveyRow>> = reactive { SyncDb.query(sql, LandQueries.SURVEYS_IN, placeId).map(LandQueries::toSurvey) }
+    fun observeSurveyRow(uid: String): Flow<SurveyRow?> = reactive { SyncDb.query(sql, LandQueries.SURVEY_BY_UID, uid).firstOrNull()?.let(LandQueries::toSurvey) }
+    fun observeRecordSets(surveyUid: String): Flow<List<RecordSetRow>> = reactive { SyncDb.query(sql, LandQueries.RECORD_SETS, surveyUid).map(LandQueries::toRecordSet) }
+    fun observeMarkedRows(): Flow<List<MarkedRow>> = reactive { SyncDb.query(sql, LandQueries.MARKED).map(LandQueries::toMarked) }
 
-    suspend fun placeById(placeId: String): PlaceRow? = ...      // PLACES with `WHERE p.uid = ?`
-    suspend fun recordSetFor(surveyUid: String, type: RecordType): RecordSetRow? = ...
-                 // uid = Identity.recordSetUid(surveyUid, type.name); no join needed
+    suspend fun placeById(placeId: String): PlaceRow? = withContext(Dispatchers.IO) {
+        SyncDb.query(sql, LandQueries.PLACE_BY_ID, placeId).firstOrNull()?.let(LandQueries::toPlace)
+    }
+
+    /** No join: the uid IS the answer, so this is a single primary-key lookup. */
+    suspend fun recordSetFor(surveyUid: String, type: RecordType): RecordSetRow? = withContext(Dispatchers.IO) {
+        val uid = Identity.recordSetUid(surveyUid, type.name)
+        SyncDb.rowsByUid(sql, "record_set", listOf(uid))[uid]
+            ?.takeIf { (it["deleted"] as? Number)?.toInt() != 1 }
+            ?.let(LandQueries::toRecordSet)
+    }
 
     /** setMark keeps going through MarkSync — `mark` is USER_AUTHORED and has one writer. */
     suspend fun setMarkOn(targetUid: String, color: String?) = MarkSync.set(appContext!!, targetUid, color)
@@ -1546,7 +1897,7 @@ In `LandRecordsRepository`, keep every existing member and add:
 
 `findSurveyId`/`findSurveyIdIn` need no synced equivalent at all: `Identity.surveyUid(placeId, surveyNo)` **is** the answer, and only existence needs a query.
 
-- [ ] **Step 7: Run everything**
+- [ ] **Step 8: Run everything**
 
 ```fish
 cd ~/Desktop/projects/irmsc/apps/android; and ./gradlew :app:testDebugUnitTest; and ./gradlew :app:assembleDebug
@@ -1555,7 +1906,7 @@ cd ~/Desktop/projects/irmsc; and npm run verify
 
 Expected: PASS on all three, and `probe-tokenizer` prints **0 fused**.
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 9: Commit**
 
 ```fish
 cd ~/Desktop/projects/irmsc
