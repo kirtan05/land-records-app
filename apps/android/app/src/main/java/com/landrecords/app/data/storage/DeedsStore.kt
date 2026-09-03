@@ -130,6 +130,21 @@ object DeedsStore {
         written
     }
 
+    /**
+     * Rewrites deeds.json from [deeds] alone, touching no scan — the restore projection's
+     * counterpart to `save`, which is `save`'s last two lines lifted out. A restored deed
+     * carries no scan file (§ class doc: scans are per-file, deliberately absent from a
+     * synced row), so callers pass `file = ""` on every entry.
+     */
+    suspend fun writeManifest(
+        context: Context,
+        district: String, taluka: String, village: String, surveyNo: String,
+        deeds: List<Deed>,
+    ) = withContext(Dispatchers.IO) {
+        val dir = dir(context, district, taluka, village, surveyNo).apply { mkdirs() }
+        File(dir, MANIFEST).writeText(toJson(deeds))
+    }
+
     private fun safeName(d: Deed): String =
         "${d.docNo}_${d.docYear}".replace(Regex("[^A-Za-z0-9]"), "_").ifBlank { "doc" }
 

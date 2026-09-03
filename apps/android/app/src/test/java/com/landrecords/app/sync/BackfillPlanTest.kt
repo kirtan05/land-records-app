@@ -144,13 +144,15 @@ class BackfillPlanTest {
     @Test
     fun summaryNamesTheGap() {
         val done = Backfill.State(blobsDownloaded = 12, bytesDownloaded = 38L * 1024 * 1024)
-        assertEquals("0 rows · 12 files · 38 MB", Backfill.summary(done))
+        // Trailing "0 surveys" is Task 7's projection count — rows and bytes are only two
+        // thirds of a restore, and the result line names documents too, not just rows.
+        assertEquals("0 rows · 12 files · 38 MB · 0 surveys", Backfill.summary(done))
         // NOT "4 missing". blobsMissing comes from the post-walk sweep asking the blob store
         // what is absent; blobsFailed counts objects that 404'd during the walk. A single
         // unrecoverable document lands in BOTH — the batch that references it imports in the
         // same run — so summing them reports one lost document as two.
         assertEquals(
-            "0 rows · 12 files · 38 MB · 3 missing · 1 failed",
+            "0 rows · 12 files · 38 MB · 3 missing · 1 failed · 0 surveys",
             Backfill.summary(done.copy(blobsMissing = 3, blobsFailed = 1)),
         )
     }

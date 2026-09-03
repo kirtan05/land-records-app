@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Context
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.landrecords.app.data.db.AppDatabase
+import com.landrecords.app.data.restore.Projection
 import com.landrecords.app.data.storage.BlobStore
 import com.landrecords.app.data.sync.MergeEngine
 import com.landrecords.app.data.sync.SyncDb
@@ -39,7 +40,7 @@ object Backfill {
     private const val PREFS = "sync"
     private const val KEY_CURSOR = "manifest_cursor"
 
-    enum class Phase { IDLE, MANIFEST, ROWS, BLOBS, DONE, FAILED }
+    enum class Phase { IDLE, MANIFEST, ROWS, BLOBS, PROJECT, DONE, FAILED }
 
     data class State(
         val running: Boolean = false,
@@ -57,6 +58,9 @@ object Backfill {
         val cursor: Long = 0,
         val error: String? = null,
         val unconfigured: Boolean = false,
+        /** How many surveys [Projection] walked in the PROJECT phase — rows and bytes are in, but
+         *  dad opens documents, and this is the count that says the projection actually ran. */
+        val surveysProjected: Int = 0,
     )
 
     private val _state = MutableStateFlow(State())
@@ -114,6 +118,7 @@ object Backfill {
         // the reason, never added to it.
         if (s.blobsMissing > 0) parts.add("${s.blobsMissing} missing")
         if (s.blobsFailed > 0) parts.add("${s.blobsFailed} failed")
+        parts.add("${s.surveysProjected} surveys")
         return parts.joinToString(" · ")
     }
 
@@ -330,6 +335,21 @@ object Backfill {
                 )
             }
             s = s.copy(blobsMissing = gap.size)
+
+            // Rows and bytes are in. Turn them back into documents — otherwise the Library
+            // renders and nothing in it opens. Failure here is NOT fatal to the restore: the
+            // bytes are safely stored and content-addressed, so the projection can be re-run
+            // any time without another download.
+            s = s.copy(phase = Phase.PROJECT)
+            _state.value = s
+            runCatching {
+                val r = Projection.run(context) {
+                    _state.value = s.copy(phase = Phase.PROJECT, surveysProjected = it.surveys)
+                }
+                s = s.copy(surveysProjected = r.surveys)
+                android.util.Log.i("LR", "projection: complete=${r.complete} partial=${r.partial} missingBytes=${r.missingBytes}")
+            }.onFailure { android.util.Log.w("LR", "projection failed (bytes are safe, re-runnable): ${it.message}") }
+
             _state.value = s.copy(running = false, phase = Phase.DONE)
         } catch (e: Exception) {
             android.util.Log.w("LR", "backfill failed: ${e.message}")

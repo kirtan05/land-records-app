@@ -63,7 +63,17 @@ class LibraryWriter(private val context: Context) {
             File(base, name).apply { writeBytes(bytes) }.absolutePath
         }
 
-    private fun writeViaMediaStore(relSubDir: String, name: String, mime: String, bytes: ByteArray): String {
+    /**
+     * Writes [bytes] into the shared Documents/LandRecords/[relSubDir] via MediaStore.
+     *
+     * Internal (not private) because [com.landrecords.app.data.restore.Projection] is this
+     * class's second caller: a `File(...).writeBytes(...)` into Documents/ throws EACCES on
+     * API 29+ (WRITE_EXTERNAL_STORAGE is capped at maxSdkVersion=28, there is no
+     * requestLegacyExternalStorage, targetSdk is 36), which is exactly why this method exists
+     * rather than a plain File write. The projection must go through the SAME path [writeRecord]
+     * does, not reinvent it.
+     */
+    internal fun writeViaMediaStore(relSubDir: String, name: String, mime: String, bytes: ByteArray): String {
         val resolver = context.contentResolver
         val fullRel = "${Environment.DIRECTORY_DOCUMENTS}/${LandRecordsStorage.ROOT_DIR_NAME}/$relSubDir".trimEnd('/')
         val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
