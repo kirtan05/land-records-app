@@ -113,6 +113,32 @@ data class MarkedRow(
 )
 
 /**
+ * One colour-marked iRCMS case, VF-7/12 scan, or entry (નોંધ) scan — the Task 9 fan-out of
+ * [MarkedRow] over the OTHER three markable tables (`mark.target_uid` is polymorphic: a
+ * record_set / ircms_case / vf_scan / entry uid, and every kind gets its own join+shape here
+ * rather than one query trying to paper over four different tables).
+ *
+ * Carries enough of the source row (case_no/office/dtv/parties, period/thok/block/old_survey,
+ * entry_number) to recompute the SAME identity string the JSON manifests use
+ * ([com.landrecords.app.data.storage.CasesStore.identity] etc.) — never a second identity
+ * scheme for the same item.
+ */
+data class MarkedCaseRow(
+    val targetUid: String, val color: String, val surveyNo: String, val token: String, val placeId: String,
+    val caseNo: String, val office: String, val dtv: String, val parties: String,
+)
+
+data class MarkedScanRow(
+    val targetUid: String, val color: String, val surveyNo: String, val token: String, val placeId: String,
+    val period: String, val thok: String, val block: String, val oldSurvey: String,
+)
+
+data class MarkedEntryRow(
+    val targetUid: String, val color: String, val surveyNo: String, val token: String, val placeId: String,
+    val entryNumber: String,
+)
+
+/**
  * Every read of the synced tables.
  *
  * Physical column order per table is `uid, content_hash, updated_at, origin, <content…>, deleted`
@@ -168,6 +194,35 @@ object LandQueries {
          ORDER BY m.color, s.place_id, s.token
     """.trimIndent()
 
+    val MARKED_CASES = """
+        SELECT m.target_uid, m.color, s.survey_no, s.token, s.place_id,
+               c.case_no, c.office, c.dtv, c.parties
+          FROM mark m
+          JOIN ircms_case c ON c.uid = m.target_uid AND c.deleted = 0
+          JOIN survey s ON s.uid = c.survey_uid AND s.deleted = 0
+         WHERE m.deleted = 0
+         ORDER BY m.color, s.place_id, s.token
+    """.trimIndent()
+
+    val MARKED_SCANS = """
+        SELECT m.target_uid, m.color, s.survey_no, s.token, s.place_id,
+               v.period, v.thok, v.block, v.old_survey
+          FROM mark m
+          JOIN vf_scan v ON v.uid = m.target_uid AND v.deleted = 0
+          JOIN survey s ON s.uid = v.survey_uid AND s.deleted = 0
+         WHERE m.deleted = 0
+         ORDER BY m.color, s.place_id, s.token
+    """.trimIndent()
+
+    val MARKED_ENTRIES = """
+        SELECT m.target_uid, m.color, s.survey_no, s.token, s.place_id, e.entry_number
+          FROM mark m
+          JOIN entry e ON e.uid = m.target_uid AND e.deleted = 0
+          JOIN survey s ON s.uid = e.survey_uid AND s.deleted = 0
+         WHERE m.deleted = 0
+         ORDER BY m.color, s.place_id, s.token
+    """.trimIndent()
+
     /**
      * Every query this file defines, keyed by name — the input to
      * `LandQueriesTest.everyQueryFiltersTombstones`, which asserts a `deleted = 0` predicate for
@@ -177,12 +232,13 @@ object LandQueries {
      * an `ircms_case` / `vf_scan` / `entry` target rather than a `record_set`) — those queries
      * MUST be added to this map when they are written. Leaving a query out of [ALL] means it is
      * untested rather than exempt; the tombstone rule applies to it regardless, so the safe
-     * default is always "join it here", never "it's fine, it's new".
+     * default is always "join it here", never "it's fine, it's new". They are in.
      */
     val ALL = mapOf(
         "PLACES" to PLACES, "PLACE_BY_ID" to PLACE_BY_ID, "SURVEYS_IN" to SURVEYS_IN,
         "SURVEY_BY_UID" to SURVEY_BY_UID, "RECORD_SETS" to RECORD_SETS,
         "SURVEY_CARDS" to SURVEY_CARDS, "MARKED" to MARKED,
+        "MARKED_CASES" to MARKED_CASES, "MARKED_SCANS" to MARKED_SCANS, "MARKED_ENTRIES" to MARKED_ENTRIES,
     )
 
     // ---- pure mappers ----------------------------------------------------
@@ -224,6 +280,26 @@ object LandQueries {
         surveyNo = s(r, "survey_no").orEmpty(),
         token = s(r, "token").orEmpty(),
         placeId = s(r, "place_id").orEmpty(),
+    )
+
+    fun toMarkedCase(r: Map<String, Any?>) = MarkedCaseRow(
+        targetUid = r["target_uid"] as String, color = s(r, "color").orEmpty(),
+        surveyNo = s(r, "survey_no").orEmpty(), token = s(r, "token").orEmpty(), placeId = s(r, "place_id").orEmpty(),
+        caseNo = s(r, "case_no").orEmpty(), office = s(r, "office").orEmpty(),
+        dtv = s(r, "dtv").orEmpty(), parties = s(r, "parties").orEmpty(),
+    )
+
+    fun toMarkedScan(r: Map<String, Any?>) = MarkedScanRow(
+        targetUid = r["target_uid"] as String, color = s(r, "color").orEmpty(),
+        surveyNo = s(r, "survey_no").orEmpty(), token = s(r, "token").orEmpty(), placeId = s(r, "place_id").orEmpty(),
+        period = s(r, "period").orEmpty(), thok = s(r, "thok").orEmpty(),
+        block = s(r, "block").orEmpty(), oldSurvey = s(r, "old_survey").orEmpty(),
+    )
+
+    fun toMarkedEntry(r: Map<String, Any?>) = MarkedEntryRow(
+        targetUid = r["target_uid"] as String, color = s(r, "color").orEmpty(),
+        surveyNo = s(r, "survey_no").orEmpty(), token = s(r, "token").orEmpty(), placeId = s(r, "place_id").orEmpty(),
+        entryNumber = s(r, "entry_number").orEmpty(),
     )
 
     /** Collapse the SURVEY_CARDS join back into one card per survey. Order is preserved. */

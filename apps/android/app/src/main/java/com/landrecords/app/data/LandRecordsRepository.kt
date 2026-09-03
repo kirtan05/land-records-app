@@ -691,6 +691,9 @@ class LandRecordsRepository(
     fun observeSurveyRow(uid: String): Flow<SurveyRow?> = reactive { SyncDb.query(sql, LandQueries.SURVEY_BY_UID, uid).firstOrNull()?.let(LandQueries::toSurvey) }
     fun observeRecordSets(surveyUid: String): Flow<List<RecordSetRow>> = reactive { SyncDb.query(sql, LandQueries.RECORD_SETS, surveyUid).map(LandQueries::toRecordSet) }
     fun observeMarkedRows(): Flow<List<MarkedRow>> = reactive { SyncDb.query(sql, LandQueries.MARKED).map(LandQueries::toMarked) }
+    fun observeMarkedCases(): Flow<List<MarkedCaseRow>> = reactive { SyncDb.query(sql, LandQueries.MARKED_CASES).map(LandQueries::toMarkedCase) }
+    fun observeMarkedScans(): Flow<List<MarkedScanRow>> = reactive { SyncDb.query(sql, LandQueries.MARKED_SCANS).map(LandQueries::toMarkedScan) }
+    fun observeMarkedEntries(): Flow<List<MarkedEntryRow>> = reactive { SyncDb.query(sql, LandQueries.MARKED_ENTRIES).map(LandQueries::toMarkedEntry) }
 
     suspend fun placeById(placeId: String): PlaceRow? = withContext(Dispatchers.IO) {
         SyncDb.query(sql, LandQueries.PLACE_BY_ID, placeId).firstOrNull()?.let(LandQueries::toPlace)
