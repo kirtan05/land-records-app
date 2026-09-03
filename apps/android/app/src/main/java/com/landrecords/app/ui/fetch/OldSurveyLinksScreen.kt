@@ -128,7 +128,13 @@ class OldSurveyLinksViewModel(
             // like the chip strip. One engine does link + scan removal + tombstone; no duplication.
             val snap = app.repository.snapshot(surveyId) ?: return@launch
             val (survey, prop) = snap
-            com.landrecords.app.fetch.Vf712Curation.decide(app, survey, prop, oldToken, keep = false)
+            val placeId = withContext(Dispatchers.IO) {
+                com.landrecords.app.data.sync.LegacyMigration.placeIdOf(app, prop)
+            }
+            val surveyUid = Identity.surveyUid(placeId, survey.surveyNo)
+            com.landrecords.app.fetch.Vf712Curation.decide(
+                app, surveyUid, prop.district, prop.taluka, prop.village, survey.surveyNo, oldToken, keep = false,
+            )
         } else {
             val surveyUid = ui.value.surveyUid
             if (surveyUid.isEmpty()) return@launch

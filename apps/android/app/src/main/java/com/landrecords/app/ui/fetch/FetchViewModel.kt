@@ -140,6 +140,8 @@ class FetchViewModel(
     /** Record the scanned old surveys as curation candidates (mirrors the headless path). */
     suspend fun proposeVf712Candidates(context: android.content.Context, oldSurveys: Collection<String>) {
         val (survey, property) = repo.snapshot(surveyId) ?: return
-        com.landrecords.app.fetch.Vf712Curation.proposeCandidates(context, survey, property, oldSurveys)
+        val placeId = com.landrecords.app.data.sync.LegacyMigration.placeIdOf(context, property)
+        val surveyUid = com.landrecords.app.data.identity.Identity.surveyUid(placeId, survey.surveyNo)
+        com.landrecords.app.fetch.Vf712Curation.proposeCandidates(context, surveyUid, oldSurveys)
     }
 }

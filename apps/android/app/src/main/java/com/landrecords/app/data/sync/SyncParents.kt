@@ -2,6 +2,7 @@ package com.landrecords.app.data.sync
 
 import android.content.Context
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.landrecords.app.data.SurveyRow
 import com.landrecords.app.data.db.PropertyEntity
 import com.landrecords.app.data.db.SurveyEntity
 import com.landrecords.app.data.identity.Identity
@@ -110,6 +111,46 @@ object SyncParents {
                 s.area, s.assessment, s.tenure, s.landUse, s.asOf,
             )))
             merge(db, "survey_alias", aliasRows(surveyUid, s.surveyNo, s.normalized))
+        }
+    }
+
+    /** The six place names a fetch has on hand — English (or the fallback [PlaceRow.englishName]
+     *  already resolved) and Gujarati, one triple each. Never cascade codes: a fetch has none to
+     *  offer, see [upsert]. */
+    data class PlaceNames6(
+        val district: String, val taluka: String, val village: String,
+        val districtGu: String, val talukaGu: String, val villageGu: String,
+    )
+
+    /**
+     * The fetch-time overload: the place already exists (its uid came off an already-resolved
+     * survey row), so this only re-merges `place_name` + `survey` + `survey_alias` — content
+     * that is idempotent when it agrees with what is already stored, which it does here since
+     * [names] came from the SAME [com.landrecords.app.data.PlaceRow] the caller read.
+     *
+     * Deliberately does NOT touch the `place` row's district/taluka/village codes: unlike
+     * [upsert]'s add-path overload, a fetch has no cascade codes to resolve, and writing this
+     * row would overlay null over codes the add path already set — a data-losing "idempotent"
+     * write that isn't. The `place` row itself is the add path's job alone.
+     */
+    fun upsert(
+        db: SupportSQLiteDatabase,
+        placeId: String,
+        names: PlaceNames6,
+        surveys: List<SurveyRow>,
+    ) {
+        SyncDb.createTables(db)
+        merge(db, "place_name", placeNameRows(
+            placeId, names.district, names.taluka, names.village,
+            names.districtGu, names.talukaGu, names.villageGu,
+        ))
+        for (s in surveys) {
+            if (s.token.isEmpty()) continue
+            merge(db, "survey", listOf(surveyRow(
+                placeId, s.uid, s.token, s.surveyNo,
+                s.area, s.assessment, s.tenure, s.landUse, s.asOf,
+            )))
+            merge(db, "survey_alias", aliasRows(s.uid, s.surveyNo))
         }
     }
 

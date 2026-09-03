@@ -114,7 +114,10 @@ class VfScansViewModel(
         val s = survey ?: return
         val p = property ?: return
         viewModelScope.launch {
-            val removed = com.landrecords.app.fetch.Vf712Curation.decide(app, s, p, oldSurvey, keep = false)
+            val surveyUid = app.repository.surveyUidOf(surveyId) ?: return@launch
+            val removed = com.landrecords.app.fetch.Vf712Curation.decide(
+                app, surveyUid, p.district, p.taluka, p.village, s.surveyNo, oldSurvey, keep = false,
+            )
             android.util.Log.i("LR", "deleteOldSurvey $oldSurvey removed $removed scan(s)")
             reload()
         }

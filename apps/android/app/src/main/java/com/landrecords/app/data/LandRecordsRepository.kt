@@ -199,6 +199,11 @@ class LandRecordsRepository(
                 com.landrecords.app.fetch.FetchQueue.enqueue(
                     context, surveyUid, com.landrecords.app.fetch.FetchService.ALL_TYPES,
                 )
+                // Announce it so the laptop can take it too. Idempotent server-side and a failure
+                // is not fatal (§1 guarantees the phone proceeds without the Worker) — this
+                // repository has no CoroutineScope of its own (correction #5: queueAutoFetch is
+                // already suspend), so runCatching here rather than a fire-and-forget launch.
+                runCatching { com.landrecords.app.sync.SyncRemote.postJob(surveyUid) }
             }
             com.landrecords.app.fetch.FetchService.start(context)
         }.onFailure { android.util.Log.w("LR", "auto-fetch queueing failed: ${it.message}") }
