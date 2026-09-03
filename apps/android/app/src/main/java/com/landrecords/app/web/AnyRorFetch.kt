@@ -9,7 +9,8 @@ import com.landrecords.app.data.model.RecordType
  * Design-agnostic: this drives an embedded WebView; the UI that hosts it comes from the approved
  * design. The CAPTCHA is auto-solved by the CNN in `packages/captcha/anyror_cnn_real.onnx` (read the
  * data-URI PNG out of img#ContentPlaceHolder1_i_captcha_1 — never re-fetch it, that rotates it);
- * the human spotlight is the fallback after 2 rejections. Superseded 2026-08-14: this contract
+ * there is no human fallback — the spotlight screens were deleted 2026-08-23 (spec §5), and a
+ * survey the CNN cannot solve stays PENDING for retry. Superseded 2026-08-14: this contract
  * previously said the CAPTCHA was never auto-solved, which was true only because no model existed.
  *
  * Key facts carried over from the desktop work (see docs/PROJECT_NOTES.md and the memory files):

@@ -28,8 +28,8 @@ import kotlinx.coroutines.withContext
  * The CAPTCHA is auto-solved by [CaptchaCnn] (pure Kotlin, ~200 ms on-device). Confidence is
  * **not** a usable gate — a wrong read at confidence 0.9665 was observed on-device — but a wrong
  * captcha is self-correcting: the site rejects it and we retry, so it costs a round-trip, not
- * data integrity. After [MAX_CAPTCHA_ATTEMPTS] rejections the item is failed and left for the
- * human spotlight in the UI, exactly as the spec requires.
+ * data integrity. After [MAX_CAPTCHA_ATTEMPTS] rejections the item is failed and stays PENDING —
+ * there is no human fallback (spec §5); it is retried, and cleared from the laptop if it sticks.
  */
 class AnyRorDriver(
     private val context: Context,
@@ -318,9 +318,9 @@ class AnyRorDriver(
             }
 
             if (!detailReady) {
-                // Falling back to the human spotlight is a UI action, so from here the queue
-                // records a failure the user can retry from the survey's status line.
-                return Result.Failed("captcha rejected $MAX_CAPTCHA_ATTEMPTS times — needs the human spotlight")
+                // No human fallback (spec §5): the queue records a failure, the survey stays
+                // PENDING, and it is retried — never surfaced as a captcha screen to the user.
+                return Result.Failed("captcha rejected $MAX_CAPTCHA_ATTEMPTS times — staying PENDING for retry")
             }
 
             // ---- VF-7/12: a grid of scanned-survey rows, each a separate PDF ----------------
