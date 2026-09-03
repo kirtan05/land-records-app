@@ -2,7 +2,6 @@ package com.landrecords.app.fetch
 
 import android.content.Context
 import com.landrecords.app.data.storage.CasesStore
-import com.landrecords.app.ui.fetch.parseCaseList
 import com.landrecords.app.web.Ircms
 import com.landrecords.app.web.IrcmsInjection
 import com.landrecords.app.web.OrderDownloader
