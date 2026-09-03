@@ -9,6 +9,26 @@ Laptop tool: `packages/sync/land.mjs`. Worker: `https://kirtanjain.com/land/*`.
 
 ---
 
+> ## THE ONE-WAY DOOR
+>
+> **v0.15.0 DELETES the "Send marks & links" button.** `HandoverExport.kt` and
+> `MarkBackfill.kt` are gone from the new build — verified, they are not in `app/src/main`.
+>
+> So there is exactly one order that works:
+>
+> ```
+> his phone on v0.14.0  →  tap Send marks & links  →  we have his list
+>                       →  THEN install v0.15.0
+> ```
+>
+> Install v0.15.0 on his phone before taking that export and you lose, permanently:
+> his survey list (the thing this whole cutover is built around), and every colour mark he
+> made between v0.8.1 and v0.13.0, which live only in Room and the JSON manifests that
+> v0.15.0 deletes.
+>
+> **Do not sideload, and do not publish to the update channel, until step 1 is done.** The
+> in-app updater pushes to every install, dad's included.
+
 ## 1. Take his survey list — PHONE REQUIRED, DO THIS FIRST
 
 His phone must be on **v0.14.0** for the export to exist. Check Settings; the footer shows the
