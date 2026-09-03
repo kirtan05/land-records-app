@@ -1,5 +1,7 @@
 package com.landrecords.app.ui.survey
 
+import android.os.Build
+import android.os.Environment
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,10 +34,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.landrecords.app.R
-import com.landrecords.app.data.db.RecordEntity
+import com.landrecords.app.data.PlaceRow
 import com.landrecords.app.data.model.RecordType
 import com.landrecords.app.data.storage.EntriesStore
+import com.landrecords.app.data.storage.LandRecordsStorage
 import com.landrecords.app.data.storage.LibraryAccess
+import com.landrecords.app.fetch.FetchQueue
+import com.landrecords.app.sync.SyncRemote
 import com.landrecords.app.web.PdfMerge
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,21 +66,15 @@ import com.landrecords.app.ui.theme.Lr
 
 @Composable
 fun SurveyDetailScreen(
-    surveyId: Long,
+    surveyUid: String,
     justAddedType: RecordType?,
     onBack: () -> Unit,
-    onFetch: (Long, RecordType) -> Unit,
-    onRegenerate: (Long, RecordType) -> Unit,
-    onCases: (Long) -> Unit,
-    onScans: (Long) -> Unit,
-    onEntries: (Long) -> Unit,
-    onDeeds: (Long) -> Unit,
-    onSiteVisit: (Long) -> Unit,
+    onSiteVisit: (String) -> Unit,
 ) {
     val app = landApp()
     val context = androidx.compose.ui.platform.LocalContext.current
     val vm: SurveyDetailViewModel = viewModel(
-        factory = viewModelFactory { initializer { SurveyDetailViewModel(app.repository, surveyId) } },
+        factory = viewModelFactory { initializer { SurveyDetailViewModel(app.repository, app, surveyUid) } },
     )
     val state by vm.uiState.collectAsStateWithLifecycle()
     val survey = state.survey
@@ -105,24 +104,18 @@ fun SurveyDetailScreen(
         }
     }
 
-    // How many entry (નોંધ) scans are on record — gates the "Entries" pill on the Integrated card.
-    // Re-reads when the integrated record's doc count changes (i.e. after a re-fetch).
+    // How many entry (નોંધ) scans are on record — gates the "View all entries" action on the
+    // Integrated card. Re-reads when the integrated record's doc count changes (i.e. after a
+    // re-fetch). "Entries" (the per-item list) and "Deeds" have no destination any more — Task 8
+    // only flips Library + Survey Detail; those screens still key on the legacy Long id and
+    // nothing here can produce one, so their pills are hidden (RecordCard.onEntries/onDeeds = null)
+    // until Task 10 converts them to survey_uid.
     var entriesCount by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val integratedDocs = state.records[RecordType.INTEGRATED]?.docCount ?: 0
     androidx.compose.runtime.LaunchedEffect(state.village, survey?.surveyNo, integratedDocs) {
         val sn = survey?.surveyNo
         entriesCount = if (sn != null && state.village.isNotBlank())
             com.landrecords.app.data.storage.EntriesStore.count(app, state.district, state.taluka, state.village, sn)
-        else 0
-    }
-
-    // Registered deeds ride the Integrated card (same AnyRoR page, captured in the same pass), so
-    // this count gates its pill. Re-read whenever the integrated record changes.
-    var deedCount by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    androidx.compose.runtime.LaunchedEffect(state.village, survey?.surveyNo, integratedDocs) {
-        val sn = survey?.surveyNo
-        deedCount = if (sn != null && state.village.isNotBlank())
-            com.landrecords.app.data.storage.DeedsStore.count(app, state.district, state.taluka, state.village, sn)
         else 0
     }
 
@@ -140,6 +133,22 @@ fun SurveyDetailScreen(
         jantri = if (sn != null) com.landrecords.app.data.jantri.JantriRates.lookup(
             app, state.village, state.villageGu, state.taluka, sn,
         ) else null
+    }
+
+    // The path each held record type would open at — null until BOTH a document exists somewhere
+    // in the corpus (blob_sha) AND its bytes are actually projected onto this device (the file
+    // stat). Re-resolved through PlaceRow.englishName + LandRecordsStorage.pdfName, the SAME
+    // derivation Task 7's projection and LibraryWriter use — a second one here would just
+    // disagree with them silently and show a pill that opens nothing.
+    var pdfPaths by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Map<RecordType, String>>(emptyMap()) }
+    androidx.compose.runtime.LaunchedEffect(state.place, survey?.surveyNo, state.records) {
+        val place = state.place
+        val sn = survey?.surveyNo
+        pdfPaths = if (place != null && sn != null) withContext(Dispatchers.IO) {
+            RecordType.entries.mapNotNull { t ->
+                resolvePdfPath(context, place, sn, t)?.let { t to it }
+            }.toMap()
+        } else emptyMap()
     }
 
     Column(Modifier.fillMaxSize().background(Land.colors.bg)) {
@@ -180,26 +189,26 @@ fun SurveyDetailScreen(
                     // Tap the area chip to cycle ha-a-m² → acre → guntha → m².
                     MetaChip(
                         Lr(R.string.meta_area_gu, R.string.meta_area_en),
-                        survey.area,
-                        com.landrecords.app.data.jantri.LandArea.format(survey.area, areaUnit)
-                            .ifBlank { areaLatinHelper(survey.area) },
-                        modifier = if (survey.area.isBlank()) Modifier
+                        survey.area.orEmpty(),
+                        com.landrecords.app.data.jantri.LandArea.format(survey.area.orEmpty(), areaUnit)
+                            .ifBlank { areaLatinHelper(survey.area.orEmpty()) },
+                        modifier = if (survey.area.isNullOrBlank()) Modifier
                         else Modifier.clickable { areaUnit = areaUnit.next() },
                     )
-                    MetaChip(Lr(R.string.meta_assessment_gu, R.string.meta_assessment_en), survey.assessment, survey.assessment.guToLatinDigits())
-                    MetaChip(Lr(R.string.meta_tenure_gu, R.string.meta_tenure_en), survey.tenure, tenureLatin(survey.tenure))
-                    MetaChip(Lr(R.string.meta_landuse_gu, R.string.meta_landuse_en), survey.landUse, landUseLatin(survey.landUse))
+                    MetaChip(Lr(R.string.meta_assessment_gu, R.string.meta_assessment_en), survey.assessment.orEmpty(), survey.assessment.orEmpty().guToLatinDigits())
+                    MetaChip(Lr(R.string.meta_tenure_gu, R.string.meta_tenure_en), survey.tenure.orEmpty(), tenureLatin(survey.tenure.orEmpty()))
+                    MetaChip(Lr(R.string.meta_landuse_gu, R.string.meta_landuse_en), survey.landUse.orEmpty(), landUseLatin(survey.landUse.orEmpty()))
                 }
             }
             jantri?.let { j ->
-                item { JantriCard(j, com.landrecords.app.data.jantri.LandArea.toSqm(survey.area)) }
+                item { JantriCard(j, com.landrecords.app.data.jantri.LandArea.toSqm(survey.area.orEmpty())) }
             }
             // On-site capture: dad taps this when standing on the plot (GPS fix + geo-tagged photo).
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     PillButton(
                         com.landrecords.app.ui.theme.L("સાઇટ મુલાકાત", "Site visit"),
-                        onClick = { onSiteVisit(surveyId) },
+                        onClick = { onSiteVisit(surveyUid) },
                         leadingIcon = Icons.Outlined.MyLocation,
                     )
                 }
@@ -209,63 +218,105 @@ fun SurveyDetailScreen(
             // (so the I·V·D·C stamp strip keeps working) — it just isn't separately fetchable.
             items(RecordType.entries.filter { it != RecordType.DEEDS }) { type ->
                 val record = state.records[type]
+                val pdfPath = pdfPaths[type]
                 RecordCard(
                     type = type,
                     docCount = record?.docCount ?: 0,
-                    asOfGu = record?.asOf ?: "",
-                    asOfLatin = (record?.asOf ?: "").guToLatinDigits(),
+                    // record_set.as_of is written null on purpose (the site's stamp goes on the
+                    // SURVEY row, not the per-type record) — read the survey's, render "—" if null.
+                    asOfGu = survey.asOf ?: "",
+                    asOfLatin = (survey.asOf ?: "").guToLatinDigits(),
                     // "Just added" only when something was actually added; a record row with 0
                     // docs means "checked, none found" (e.g. no iRCMS cases / no deeds).
                     justAdded = type == justAddedType && (record?.docCount ?: 0) > 0,
                     checked = record != null,
                     mark = record?.mark,
-                    onSetMark = { newMark -> record?.let { vm.setMark(it.id, newMark) } },
-                    onView = {
-                        // Name the opened copy so a "share from the PDF viewer" carries a good filename.
-                        val vil = state.villageLatin.ifBlank { "Land" }
-                        val typeName = when (type) {
-                            RecordType.INTEGRATED -> "Integrated Record"
-                            RecordType.VF712 -> "VF 7-12"
-                            RecordType.DEEDS -> "Deeds"
-                            RecordType.IRCMS -> "iRCMS Cases"
+                    onSetMark = { newMark -> record?.let { vm.setMark(it.uid, newMark) } },
+                    onView = pdfPath?.let { path ->
+                        {
+                            val vil = state.villageLatin.ifBlank { "Land" }
+                            val typeName = when (type) {
+                                RecordType.INTEGRATED -> "Integrated Record"
+                                RecordType.VF712 -> "VF 7-12"
+                                RecordType.DEEDS -> "Deeds"
+                                RecordType.IRCMS -> "iRCMS Cases"
+                            }
+                            val ok = LibraryAccess.view(context, path, "$vil ${survey.surveyNo} $typeName.pdf")
+                            if (!ok) android.widget.Toast.makeText(context, "Can't open this file", android.widget.Toast.LENGTH_SHORT).show()
                         }
-                        val ok = LibraryAccess.view(context, record?.pdfPath, "$vil ${survey.surveyNo} $typeName.pdf")
-                        if (!ok) android.widget.Toast.makeText(context, "Can't open this file", android.widget.Toast.LENGTH_SHORT).show()
                     },
-                    onRegenerate = { onRegenerate(surveyId, type) },
-                    onShare = {
-                        val typeTag = when (type) {
-                            RecordType.INTEGRATED -> "Integrated_Survey_Record"
-                            RecordType.VF712 -> "VF_7_12"
-                            RecordType.DEEDS -> "Registered_Deeds"
-                            RecordType.IRCMS -> "iRCMS_Cases"
+                    onRegenerate = null, // no destination — RegenerateScreen has no survey_uid caller yet
+                    onShare = pdfPath?.let { path ->
+                        {
+                            val typeTag = when (type) {
+                                RecordType.INTEGRATED -> "Integrated_Survey_Record"
+                                RecordType.VF712 -> "VF_7_12"
+                                RecordType.DEEDS -> "Registered_Deeds"
+                                RecordType.IRCMS -> "iRCMS_Cases"
+                            }
+                            val vil = state.villageLatin.ifBlank { "Land" }
+                            val shareName = "${vil}_${survey.surveyNo}_$typeTag.pdf"
+                            val ok = LibraryAccess.share(context, path, shareName)
+                            if (!ok) android.widget.Toast.makeText(context, "Nothing to share yet", android.widget.Toast.LENGTH_SHORT).show()
                         }
-                        val vil = state.villageLatin.ifBlank { "Land" }
-                        val shareName = "${vil}_${survey.surveyNo}_$typeTag.pdf"
-                        val ok = LibraryAccess.share(context, record?.pdfPath, shareName)
-                        if (!ok) android.widget.Toast.makeText(context, "Nothing to share yet", android.widget.Toast.LENGTH_SHORT).show()
                     },
-                    onGet = { onFetch(surveyId, type) },
-                    onCases = if (type == RecordType.IRCMS) ({ onCases(surveyId) }) else null,
-                    onScans = if (type == RecordType.VF712) ({ onScans(surveyId) }) else null,
-                    onEntries = if (type == RecordType.INTEGRATED && entriesCount > 0) ({ onEntries(surveyId) }) else null,
+                    onGet = {
+                        scope.launch {
+                            FetchQueue.enqueue(context, surveyUid, listOf(type.name))
+                            SyncRemote.postJob(surveyUid)
+                            android.widget.Toast.makeText(context, "Queued", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onCases = null,
+                    onScans = null,
+                    onEntries = null,
                     onViewAllEntries = if (type == RecordType.INTEGRATED && entriesCount > 0) ({ viewAllEntries() }) else null,
-                    // Only once the integrated record has actually been fetched — before that we
-                    // don't know whether this survey has deeds, and "No deeds" would be a lie.
-                    onDeeds = if (type == RecordType.INTEGRATED && state.records[RecordType.DEEDS] != null)
-                        ({ onDeeds(surveyId) }) else null,
-                    deedCount = deedCount,
+                    onDeeds = null,
+                    deedCount = 0,
                 )
             }
             item {
                 DashedButton(
                     text = Lr(R.string.get_more_records_gu, R.string.get_more_records_en),
-                    onClick = { onFetch(surveyId, RecordType.INTEGRATED) },
+                    onClick = {
+                        scope.launch {
+                            FetchQueue.enqueue(context, surveyUid, com.landrecords.app.fetch.FetchService.ALL_TYPES)
+                            SyncRemote.postJob(surveyUid)
+                            android.widget.Toast.makeText(context, "Queued", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     modifier = Modifier.padding(top = 6.dp),
                 )
             }
         }
     }
+}
+
+/**
+ * The path a held record type's PDF would live at, IF the bytes have actually been projected
+ * onto this device — a MediaStore-relative path on Q+ ("Documents/LandRecords/…"), an absolute
+ * File path below it. Mirrors [com.landrecords.app.data.storage.LibraryWriter.writeRecord]'s own
+ * `relDir` formula exactly (NOT [LandRecordsStorage.surveyDir], which leaves the survey number's
+ * '/' intact and would nest a folder nothing else reads) — never a second/fourth derivation.
+ *
+ * `blob_sha != null` says a document exists somewhere in the corpus; [LibraryAccess.contentUriFor]
+ * finding it says it is on THIS device, right here. Only the second fact unhides a pill: showing
+ * View/Share on the first alone means a tap that opens nothing.
+ */
+private fun resolvePdfPath(context: android.content.Context, place: PlaceRow, surveyNo: String, type: RecordType): String? {
+    val d = place.englishName(context, PlaceRow.Level.DISTRICT)
+    val t = place.englishName(context, PlaceRow.Level.TALUKA)
+    val v = place.englishName(context, PlaceRow.Level.VILLAGE)
+    if (d.isBlank() || t.isBlank() || v.isBlank()) return null
+    val safeSurvey = surveyNo.trim().replace('/', '_')
+    val relDir = "$d/$t/$v/Survey $safeSurvey"
+    val name = LandRecordsStorage.pdfName(type)
+    val path = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        "${Environment.DIRECTORY_DOCUMENTS}/${LandRecordsStorage.ROOT_DIR_NAME}/$relDir/$name"
+    } else {
+        File(LandRecordsStorage.libraryRoot(), relDir).let { File(it, name) }.absolutePath
+    }
+    return path.takeIf { LibraryAccess.contentUriFor(context, it) != null }
 }
 
 private fun tenureLatin(gu: String): String = when {
