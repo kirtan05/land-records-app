@@ -1,13 +1,21 @@
 package com.landrecords.app.data
 
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.landrecords.app.data.db.AppDatabase
 import com.landrecords.app.data.db.PropertyEntity
 import com.landrecords.app.data.db.RecordEntity
 import com.landrecords.app.data.db.SurveyEntity
 import com.landrecords.app.data.model.RecordType
+import com.landrecords.app.data.sync.DbSignal
+import com.landrecords.app.data.sync.SyncDb
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 /** A survey plus the document count of each record type it holds (0 = missing). */
 data class SurveyWithCounts(
@@ -652,5 +660,61 @@ class LandRecordsRepository(
             }
         }
         return path
+    }
+
+    // ---- synced-table reads (Task 6) --------------------------------------
+    //
+    // Additive, alongside every Room read above: nothing here replaces a call site yet, each
+    // screen switches over in its own later commit. Kept in the same class rather than a new
+    // one because both halves share `db` and `appContext`, and a second repository object
+    // would just be two places to look for "how does the Library read its rows".
+
+    /**
+     * The raw SQLite handle. Room's RoomDatabase exposes `openHelper` too, so this line is
+     * IDENTICAL before and after the schema collapse — which is why the reads below survive
+     * Task 11 without a single edit.
+     */
+    private val sql: SupportSQLiteDatabase get() = db.openHelper.writableDatabase
+
+    /** One-shot read, re-run on every DbSignal tick. This is what replaces Room's reactivity. */
+    private fun <T> reactive(read: suspend () -> T): Flow<T> =
+        DbSignal.generation.map { read() }.flowOn(Dispatchers.IO).conflate()
+
+    /**
+     * Every read goes through SyncDb.query — the ONE row reader (Task 6 Step 3). There is no
+     * second cursor walk in this file, and adding one would be a second answer to "is doc_count
+     * a Long".
+     */
+    fun observePlaces(): Flow<List<PlaceRow>> = reactive { SyncDb.query(sql, LandQueries.PLACES).map(LandQueries::toPlace) }
+    fun observeSurveyCards(): Flow<List<SurveyCard>> = reactive { LandQueries.foldCards(SyncDb.query(sql, LandQueries.SURVEY_CARDS)) }
+    fun observeSurveysIn(placeId: String): Flow<List<SurveyRow>> = reactive { SyncDb.query(sql, LandQueries.SURVEYS_IN, placeId).map(LandQueries::toSurvey) }
+    fun observeSurveyRow(uid: String): Flow<SurveyRow?> = reactive { SyncDb.query(sql, LandQueries.SURVEY_BY_UID, uid).firstOrNull()?.let(LandQueries::toSurvey) }
+    fun observeRecordSets(surveyUid: String): Flow<List<RecordSetRow>> = reactive { SyncDb.query(sql, LandQueries.RECORD_SETS, surveyUid).map(LandQueries::toRecordSet) }
+    fun observeMarkedRows(): Flow<List<MarkedRow>> = reactive { SyncDb.query(sql, LandQueries.MARKED).map(LandQueries::toMarked) }
+
+    suspend fun placeById(placeId: String): PlaceRow? = withContext(Dispatchers.IO) {
+        SyncDb.query(sql, LandQueries.PLACE_BY_ID, placeId).firstOrNull()?.let(LandQueries::toPlace)
+    }
+
+    /** No join: the uid IS the answer, so this is a single primary-key lookup. */
+    suspend fun recordSetFor(surveyUid: String, type: RecordType): RecordSetRow? = withContext(Dispatchers.IO) {
+        val uid = com.landrecords.app.data.identity.Identity.recordSetUid(surveyUid, type.name)
+        SyncDb.rowsByUid(sql, "record_set", listOf(uid))[uid]
+            ?.takeIf { (it["deleted"] as? Number)?.toInt() != 1 }
+            ?.let(LandQueries::toRecordSet)
+    }
+
+    /** setMark keeps going through MarkSync — `mark` is USER_AUTHORED and has one writer. */
+    suspend fun setMarkOn(targetUid: String, color: String?) =
+        com.landrecords.app.data.sync.MarkSync.set(appContext!!, targetUid, color)
+
+    suspend fun deleteSurveyUid(uid: String) = withContext(Dispatchers.IO) {
+        LandWrites.tombstoneSurvey(sql, uid)
+        DbSignal.tick()
+    }
+
+    suspend fun deletePlaceId(id: String) = withContext(Dispatchers.IO) {
+        LandWrites.tombstonePlace(sql, id)
+        DbSignal.tick()
     }
 }

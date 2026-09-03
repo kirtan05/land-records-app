@@ -50,6 +50,17 @@ export function createTables(db) {
     // Every table is swept by updated_at during an incremental export.
     db.exec(`CREATE INDEX IF NOT EXISTS ${t}_updated ON ${t}(updated_at)`);
   }
+  // Join keys the app's LandQueries reads on. Not schema content — they change no
+  // content_hash — but without them every library render is a full table scan. Mirrored in
+  // apps/android/.../data/sync/SyncDb.kt; the two createTables must stay identical.
+  db.exec('CREATE INDEX IF NOT EXISTS place_name_place ON place_name(place_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS survey_place ON survey(place_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS record_set_survey ON record_set(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS vf_scan_survey ON vf_scan(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS entry_survey ON entry(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS ircms_case_survey ON ircms_case(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS deed_link_survey ON deed_link(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS mark_target ON mark(target_uid)');
 }
 
 export function rowsByUid(db, table, uids) {
