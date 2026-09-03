@@ -77,7 +77,7 @@ object SyncParents {
 
     /**
      * Upsert place + survey parents for a property and its surveys, keyed off the SAME placeId
-     * every other resolver uses (see [LegacyMigration.placeIdOf]). Call from the add path and
+     * every other resolver uses (see [com.landrecords.app.data.place.PlaceResolve.placeIdOf]). Call from the add path and
      * before filing a fetched child. Runs on the caller's dispatcher; failures are the caller's
      * to swallow (a missing parent is a sync-completeness issue, never a reason to fail an add or
      * a fetch).
@@ -89,7 +89,7 @@ object SyncParents {
         surveys: List<SurveyEntity>,
     ) {
         SyncDb.createTables(db)
-        val codes = LegacyMigration.resolveCodesBoth(
+        val codes = com.landrecords.app.data.place.PlaceResolve.resolveCodesBoth(
             context, property.district, property.taluka, property.village,
             property.districtGu, property.talukaGu, property.villageGu,
         )

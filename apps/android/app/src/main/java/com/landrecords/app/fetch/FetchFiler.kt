@@ -67,9 +67,13 @@ class FetchFiler(
         }.onFailure { android.util.Log.w("LR", "sync parents (fetch) failed: ${it.message}") }
     }
 
-    /** Delegates to the ONE resolver — see [LegacyMigration.placeIdOf]. */
+    /** Delegates to the ONE resolver — see [com.landrecords.app.data.place.PlaceResolve.placeIdOf]. */
     fun placeIdFor(property: PropertyEntity): String =
-        com.landrecords.app.data.sync.LegacyMigration.placeIdOf(context, property)
+        com.landrecords.app.data.place.PlaceResolve.placeIdOf(
+            context,
+            property.district, property.taluka, property.village,
+            property.districtGu, property.talukaGu, property.villageGu,
+        )
 
     /**
      * File an AnyRoR capture. One page yields the integrated record, the VF-6 entry list and the

@@ -5,7 +5,7 @@ import com.landrecords.app.data.db.PropertyEntity
 import com.landrecords.app.data.db.SurveyEntity
 import com.landrecords.app.data.identity.Identity
 import com.landrecords.app.data.storage.VfScansStore
-import com.landrecords.app.data.sync.LegacyMigration
+import com.landrecords.app.data.place.PlaceResolve
 import com.landrecords.app.data.sync.OldSurveyMatcher
 import com.landrecords.app.data.sync.SyncDb
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +59,11 @@ object Vf712Curation {
         property: PropertyEntity,
         oldSurveys: Collection<String>,
     ) = withContext(Dispatchers.IO) {
-        val placeId = LegacyMigration.placeIdOf(context, property)
+        val placeId = PlaceResolve.placeIdOf(
+            context,
+            property.district, property.taluka, property.village,
+            property.districtGu, property.talukaGu, property.villageGu,
+        )
         val surveyUid = Identity.surveyUid(placeId, survey.surveyNo)
         val d = db(context)
         SyncDb.createTables(d)
@@ -91,7 +95,11 @@ object Vf712Curation {
         oldSurveyRaw: String,
         keep: Boolean,
     ): Int = withContext(Dispatchers.IO) {
-        val placeId = LegacyMigration.placeIdOf(context, property)
+        val placeId = PlaceResolve.placeIdOf(
+            context,
+            property.district, property.taluka, property.village,
+            property.districtGu, property.talukaGu, property.villageGu,
+        )
         val surveyUid = Identity.surveyUid(placeId, survey.surveyNo)
         val oldToken = Identity.surveyToken(oldSurveyRaw)
         val state = if (keep) OldSurveyMatcher.State.CONFIRMED else OldSurveyMatcher.State.REJECTED

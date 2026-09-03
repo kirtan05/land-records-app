@@ -4,11 +4,8 @@ import android.content.Context
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.landrecords.app.data.db.AppDatabase
 import com.landrecords.app.data.identity.Identity
-import com.landrecords.app.data.place.CascadeMatch
-import com.landrecords.app.data.place.PlaceCodes
 import com.landrecords.app.data.place.PlaceNames
 import com.landrecords.app.data.storage.BlobStore
-import com.landrecords.app.ui.property.CascadeData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -309,69 +306,26 @@ object LegacyMigration {
         else -> "image/jpeg"
     }
 
-    /** Gujarati if it contains any Gujarati codepoint, else Latin. Good enough to label a name. */
-    /**
-     * Resolve a place to its (district, taluka, village) cascade codes, or null when the
-     * catalogue cannot do it unambiguously.
-     *
-     * Deliberately strict, exactly like [PlaceNames.canonical]: it resolves a village only
-     * within a matched district and taluka and gives up the moment anything is ambiguous.
-     * Merging two genuinely different villages would corrupt real land records, so "don't
-     * know" always beats a guess — the caller falls back to a provisional `gj?:` id, which
-     * can be corrected later by uid without re-fetching anything.
-     */
-    fun resolveCodes(context: Context, district: String, taluka: String, village: String): Triple<String, String, String>? {
-        // 1. Codes AnyRoR itself gave us when this village was added — always authoritative,
-        //    because they are the site's own option values, not a name match at all.
-        PlaceCodes.lookup(context, district, taluka, village)?.let { return it }
+    // resolveCodes / resolveCodesBoth / placeIdOf moved to data/place/PlaceResolve.kt — that
+    // object has 6 retained callers outside this file (LandRecordsRepository, FetchFiler,
+    // Vf712Curation, FetchBackfill, SyncParents), so it must survive this file's deletion.
+    // These delegate rather than disappear, so run() below and the not-yet-deleted ui/fetch/
+    // screens keep compiling until Task 11 removes them.
+    fun resolveCodes(context: Context, district: String, taluka: String, village: String) =
+        com.landrecords.app.data.place.PlaceResolve.resolveCodes(context, district, taluka, village)
 
-        // 2. Otherwise match the bundled catalogue the same tolerant way the live cascade
-        //    prefill does. Exact-equality matching used to fail here on real data (Valetva:
-        //    "Nadiad Gramya" vs "Nadiad", વળેટવા vs વલેટવા) and sent the place to a provisional
-        //    id even though its codes were in the shipped asset. See CascadeMatch.
-        val d = CascadeMatch.pick(district, CascadeData.districts(context)) { listOf(it.en, it.gu) }
-            ?: return null
-        val t = CascadeMatch.pick(taluka, CascadeData.talukasFor(context, d.code).orEmpty()) { listOf(it.en, it.gu) }
-            ?: return null
-        val v = CascadeMatch.pick(village, CascadeData.villagesFor(context, d.code, t.code).orEmpty()) { listOf(it.en, it.gu) }
-            ?: return null
-
-        return Triple(d.code, t.code, v.code)
-    }
-
-    /**
-     * **The** place_id for a stored property. Every caller must use this one function.
-     *
-     * The migration, the fetch filer, the auto-fetch queue and the curation screen all have to
-     * derive the same id for the same village — a disagreement would give one survey two
-     * `survey_uid`s and silently duplicate every row hanging off it. Centralised here for
-     * exactly that reason; do not re-derive it inline.
-     */
-    fun placeIdOf(context: Context, property: com.landrecords.app.data.db.PropertyEntity): String {
-        val codes = resolveCodesBoth(
-            context,
-            property.district, property.taluka, property.village,
-            property.districtGu, property.talukaGu, property.villageGu,
-        )
-        return if (codes != null) Identity.placeId(codes.first, codes.second, codes.third)
-        else Identity.provisionalPlaceId(property.district, property.taluka, property.village)
-    }
-
-    /**
-     * Resolve using BOTH spellings the app holds for a place. The English and Gujarati fields
-     * each fail on different villages — "Nadiad Gramya" resolves only via English, વળેટવા only
-     * via Gujarati — so trying both is what gets the coverage.
-     */
     fun resolveCodesBoth(
         context: Context,
         district: String, taluka: String, village: String,
         districtGu: String, talukaGu: String, villageGu: String,
-    ): Triple<String, String, String>? =
-        resolveCodes(context, district, taluka, village)
-            ?: resolveCodes(context, districtGu, talukaGu, villageGu)
-            // Mixed: the catalogue's own pairing is per-level, so a place whose taluka is only
-            // findable in one script and whose village is only findable in the other still
-            // resolves rather than falling back to a provisional id.
-            ?: resolveCodes(context, district, talukaGu, villageGu)
-            ?: resolveCodes(context, districtGu, taluka, village)
+    ) = com.landrecords.app.data.place.PlaceResolve.resolveCodesBoth(
+        context, district, taluka, village, districtGu, talukaGu, villageGu,
+    )
+
+    fun placeIdOf(context: Context, property: com.landrecords.app.data.db.PropertyEntity): String =
+        com.landrecords.app.data.place.PlaceResolve.placeIdOf(
+            context,
+            property.district, property.taluka, property.village,
+            property.districtGu, property.talukaGu, property.villageGu,
+        )
 }

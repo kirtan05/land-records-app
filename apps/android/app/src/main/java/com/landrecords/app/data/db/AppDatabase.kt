@@ -37,7 +37,8 @@ abstract class AppDatabase : RoomDatabase() {
          * v2 → v3: add the synced tables (docs/specs/2026-08-14-unified-db-and-autofetch-design.md
          * §1–§3). Purely additive — every existing table is untouched, so dad's already-fetched
          * surveys, records and marks survive. The new tables start empty and are populated by
-         * the migration in [com.landrecords.app.data.sync.LegacyMigration], which is re-runnable
+         * the migration in [com.landrecords.app.data.sync.LegacyMigration] (its place_id resolver
+         * now lives in [com.landrecords.app.data.place.PlaceResolve]), which is re-runnable
          * and can therefore be retried if it is interrupted.
          *
          * The schema is generated from SyncSchema rather than written out here, so the app and

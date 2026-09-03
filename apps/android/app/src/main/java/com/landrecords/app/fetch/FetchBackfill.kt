@@ -3,7 +3,7 @@ package com.landrecords.app.fetch
 import android.content.Context
 import com.landrecords.app.data.LandRecordsRepository
 import com.landrecords.app.data.model.RecordType
-import com.landrecords.app.data.sync.LegacyMigration
+import com.landrecords.app.data.place.PlaceResolve
 import com.landrecords.app.data.identity.Identity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -50,7 +50,11 @@ object FetchBackfill {
             val property = properties[card.survey.propertyId]
             if (property == null) { unresolved++; continue }
 
-            val placeId = LegacyMigration.placeIdOf(context, property)
+            val placeId = PlaceResolve.placeIdOf(
+            context,
+            property.district, property.taluka, property.village,
+            property.districtGu, property.talukaGu, property.villageGu,
+        )
             val surveyUid = Identity.surveyUid(placeId, card.survey.surveyNo)
 
             val missing = FetchService.ALL_TYPES.filter { name ->
@@ -87,7 +91,11 @@ object FetchBackfill {
         var n = 0
         for (card in cards) {
             val property = properties[card.survey.propertyId] ?: continue
-            val placeId = LegacyMigration.placeIdOf(context, property)
+            val placeId = PlaceResolve.placeIdOf(
+            context,
+            property.district, property.taluka, property.village,
+            property.districtGu, property.talukaGu, property.villageGu,
+        )
             val surveyUid = Identity.surveyUid(placeId, card.survey.surveyNo)
             n += FetchQueue.requeue(context, surveyUid, FetchService.ALL_TYPES)
         }

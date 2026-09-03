@@ -181,7 +181,11 @@ class LandRecordsRepository(
         val context = appContext ?: return
         runCatching {
             val property = db.propertyDao().byId(propertyId) ?: return
-            val placeId = com.landrecords.app.data.sync.LegacyMigration.placeIdOf(context, property)
+            val placeId = com.landrecords.app.data.place.PlaceResolve.placeIdOf(
+                context,
+                property.district, property.taluka, property.village,
+                property.districtGu, property.talukaGu, property.villageGu,
+            )
             for (no in surveyNos) {
                 val surveyUid = com.landrecords.app.data.identity.Identity.surveyUid(placeId, no)
                 com.landrecords.app.fetch.FetchQueue.enqueue(
@@ -220,7 +224,11 @@ class LandRecordsRepository(
     suspend fun surveyUidOf(surveyId: Long): String? {
         val ctx = appContext ?: return null
         val (survey, property) = snapshot(surveyId) ?: return null
-        val placeId = com.landrecords.app.data.sync.LegacyMigration.placeIdOf(ctx, property)
+        val placeId = com.landrecords.app.data.place.PlaceResolve.placeIdOf(
+            ctx,
+            property.district, property.taluka, property.village,
+            property.districtGu, property.talukaGu, property.villageGu,
+        )
         return com.landrecords.app.data.identity.Identity.surveyUid(placeId, survey.surveyNo)
     }
 
