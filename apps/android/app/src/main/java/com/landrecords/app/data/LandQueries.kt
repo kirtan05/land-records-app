@@ -398,6 +398,7 @@ object LandWrites {
     }
 
     fun tombstonePlace(db: SupportSQLiteDatabase, placeId: String) {
+        val touched = HashSet<String>()
         for (row in SyncDb.allRows(db, "survey").filter { live(it) && it["place_id"] == placeId }) {
             tombstoneSurvey(db, row["uid"] as String)
         }
@@ -405,9 +406,23 @@ object LandWrites {
         // village keeps its names, they re-export, and the next backfill re-creates a named place
         // with no surveys under it — a ghost village card.
         tomb(db, "place_name", SyncDb.allRows(db, "place_name").filter { live(it) && it["place_id"] == placeId })
+        // deed is keyed by place_id, NOT survey_uid (one deed legitimately touches several
+        // surveys — Bhalej 174/પૈકી1), so tombstoneSurvey's SURVEY_CHILDREN walk never reaches
+        // it. Missing this left `deed` and its `deed_party` children un-tombstoned forever: they
+        // re-export on the next push and resurrect on the next backfill after a village delete.
+        val deeds = SyncDb.allRows(db, "deed").filter { live(it) && it["place_id"] == placeId }
+        val deedUids = deeds.map { it["uid"] as String }.toSet()
+        touched += deedUids
+        if (deedUids.isNotEmpty()) {
+            val parties = SyncDb.allRows(db, "deed_party").filter { live(it) && it["deed_uid"] in deedUids }
+            parties.forEach { touched.add(it["uid"] as String) }
+            tomb(db, "deed_party", parties)
+        }
+        tomb(db, "deed", deeds)
         SyncDb.rowsByUid(db, "place", listOf(placeId))[placeId]?.takeIf(::live)?.let {
             tomb(db, "place", listOf(it))
         }
+        tombstoneMarksFor(db, touched)
         // place_merge rows pointing at this place are deliberately LEFT: they are the record that
         // a provisional id resolved here, and they are what stops the same provisional id being
         // re-resolved somewhere else. A merge record outlives the row it merged.

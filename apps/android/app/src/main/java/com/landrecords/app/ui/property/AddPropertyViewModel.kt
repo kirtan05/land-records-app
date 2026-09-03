@@ -18,7 +18,7 @@ class AddPropertyViewModel(private val repo: LandRecordsRepository) : ViewModel(
         taluka: String, talukaGu: String,
         village: String, villageGu: String,
         surveyNos: List<String>,
-        onSaved: (Long, List<String>) -> Unit,
+        onSaved: (String, List<String>) -> Unit,
     ) {
         viewModelScope.launch {
             val result = repo.addPropertyDetailed(
@@ -28,7 +28,7 @@ class AddPropertyViewModel(private val repo: LandRecordsRepository) : ViewModel(
                 surveyNos,
             )
             // Duplicates are the survey numbers that were already in the village (kept, not overwritten).
-            onSaved(result.propertyId, result.duplicates)
+            onSaved(result.placeId, result.duplicates)
         }
     }
 }

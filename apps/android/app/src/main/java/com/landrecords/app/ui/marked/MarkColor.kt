@@ -7,9 +7,9 @@ import com.landrecords.app.ui.theme.LocalLang
 import com.landrecords.app.ui.theme.join
 
 /**
- * The fixed palette of export marks (6 colours). A record carries one mark id (stored in
- * [com.landrecords.app.data.db.RecordEntity.mark]); the Marked screen groups by it so dad can send
- * or print everything of one colour together.
+ * The fixed palette of export marks (6 colours). A record set/case/scan/entry carries one mark
+ * id (the synced `mark.color` column, keyed by `mark.target_uid` — see `data/LandQueries.kt`);
+ * the Marked screen groups by it so dad can send or print everything of one colour together.
  *
  * Each colour has a built-in default name, but the user can rename it (persisted in
  * [com.landrecords.app.AppState.markName]) e.g. "To print", "Ramesh" — use [label] to read the

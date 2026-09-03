@@ -140,6 +140,12 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     kapt(libs.androidx.room.compiler)
 
+    // SupportSQLiteDatabase reached the app transitively through room-runtime. Room no longer
+    // maps anything (data/db/AppDatabase.kt is a plain SupportSQLiteOpenHelper), so declare
+    // what we actually use rather than depend on it silently through Room.
+    implementation(libs.androidx.sqlite)
+    implementation(libs.androidx.sqlite.framework)
+
     implementation(libs.androidx.webkit)
     implementation(libs.androidx.documentfile)
     implementation(libs.kotlinx.coroutines.android)

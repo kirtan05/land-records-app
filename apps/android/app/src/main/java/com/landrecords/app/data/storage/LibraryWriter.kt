@@ -52,8 +52,10 @@ class LibraryWriter(private val context: Context) {
 
     /**
      * Writes one file at the root of the visible library — `Documents/LandRecords/<name>` —
-     * rather than under a survey folder. Used by [HandoverExport], whose whole point is a copy
-     * reachable by a file manager or a USB cable.
+     * rather than under a survey folder. Was used by the pre-cutover Handover export (a copy
+     * reachable by a file manager or a USB cable, deleted in the schema collapse); kept here as
+     * the one function that knows how to place a file at the library root, for whatever future
+     * whole-library export replaces it.
      */
     fun writeToLibraryRoot(name: String, mime: String, bytes: ByteArray): String =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

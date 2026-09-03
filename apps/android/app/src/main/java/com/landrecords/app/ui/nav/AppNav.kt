@@ -14,13 +14,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.landrecords.app.data.model.RecordType
-import com.landrecords.app.ui.fetch.IrcmsBatchScreen
-import com.landrecords.app.ui.fetch.DeedsScreen
-import com.landrecords.app.ui.fetch.EntriesScreen
-import com.landrecords.app.ui.fetch.IrcmsCasesScreen
-import com.landrecords.app.ui.fetch.FetchStatusScreen
-import com.landrecords.app.ui.fetch.OldSurveyLinksScreen
-import com.landrecords.app.ui.fetch.VfScansScreen
 import com.landrecords.app.ui.library.LibraryScreen
 import com.landrecords.app.ui.maps.MapsScreen
 import com.landrecords.app.ui.marked.MarkedScreen
@@ -33,36 +26,16 @@ import com.landrecords.app.ui.theme.LandMotion
 private object Routes {
     const val LIBRARY = "library"
     const val SURVEY = "survey?uid={uid}&justAdded={justAdded}"
-    /** §2: curate which OLD survey numbers belong to this survey (VF-7/12 ddlOldScannedSno). */
-    const val OLD_LINKS = "old_links/{surveyId}"
-    const val FETCH_STATUS = "fetch_status"
     const val ADD = "add_property"
     const val SETTINGS = "settings"
     const val MARKED = "marked"
     const val MAPS = "maps"
-    const val IRCMS_BATCH = "ircms_batch/{propertyId}?refetch={refetch}"
-    const val IRCMS_CASES = "ircms_cases/{surveyId}"
-    const val VF_SCANS = "vf_scans/{surveyId}"
-    const val ENTRIES = "entries/{surveyId}"
-    const val DEEDS = "deeds/{surveyId}"
     /** On-site capture: GPS fixes + geo-tagged photos filed under a survey (local only). */
     const val SITE = "site?uid={uid}"
 
     fun survey(uid: String, justAdded: String? = null) =
         "survey?uid=${Uri.encode(uid)}&justAdded=${justAdded ?: ""}"
-    fun ircmsBatch(propertyId: Long, refetch: Boolean = false) = "ircms_batch/$propertyId?refetch=$refetch"
-    fun ircmsCases(surveyId: Long) = "ircms_cases/$surveyId"
-    fun vfScans(surveyId: Long) = "vf_scans/$surveyId"
-    fun entries(surveyId: Long) = "entries/$surveyId"
-    fun deeds(surveyId: Long) = "deeds/$surveyId"
     fun site(uid: String) = "site?uid=${Uri.encode(uid)}"
-
-    /**
-     * §2 old-survey curation. The screen is built and routed; where its entry point sits on the
-     * survey card is a DESIGN decision, so it is deliberately not wired into SurveyDetailScreen
-     * here — add `onOldLinks = { nav.navigate(Routes.oldLinks(it)) }` wherever the design puts it.
-     */
-    fun oldLinks(surveyId: Long) = "old_links/$surveyId"
 }
 
 /**
@@ -121,69 +94,11 @@ fun AppNav(navController: NavHostController = rememberNavController()) {
             )
         }
         composable(
-            Routes.IRCMS_BATCH,
-            arguments = listOf(
-                navArgument("propertyId") { type = NavType.LongType },
-                navArgument("refetch") { type = NavType.BoolType; defaultValue = false },
-            ),
-        ) { entry ->
-            val pid = entry.arguments?.getLong("propertyId") ?: return@composable
-            val refetch = entry.arguments?.getBoolean("refetch") ?: false
-            IrcmsBatchScreen(
-                propertyId = pid,
-                refetch = refetch,
-                onBack = { navController.popBackStack() },
-                onDone = { navController.popBackStack() },
-            )
-        }
-        composable(
-            Routes.IRCMS_CASES,
-            arguments = listOf(navArgument("surveyId") { type = NavType.LongType }),
-        ) { entry ->
-            val id = entry.arguments?.getLong("surveyId") ?: return@composable
-            IrcmsCasesScreen(surveyId = id, onBack = { navController.popBackStack() })
-        }
-        composable(
-            Routes.VF_SCANS,
-            arguments = listOf(navArgument("surveyId") { type = NavType.LongType }),
-        ) { entry ->
-            val id = entry.arguments?.getLong("surveyId") ?: return@composable
-            VfScansScreen(
-                surveyId = id,
-                onBack = { navController.popBackStack() },
-                onOldLinks = { navController.navigate(Routes.oldLinks(id)) },
-            )
-        }
-        composable(
-            Routes.ENTRIES,
-            arguments = listOf(navArgument("surveyId") { type = NavType.LongType }),
-        ) { entry ->
-            val id = entry.arguments?.getLong("surveyId") ?: return@composable
-            EntriesScreen(surveyId = id, onBack = { navController.popBackStack() })
-        }
-        composable(
-            Routes.DEEDS,
-            arguments = listOf(navArgument("surveyId") { type = NavType.LongType }),
-        ) { entry ->
-            val id = entry.arguments?.getLong("surveyId") ?: return@composable
-            DeedsScreen(surveyId = id, onBack = { navController.popBackStack() })
-        }
-        composable(
             Routes.SITE,
             arguments = listOf(navArgument("uid") { type = NavType.StringType; defaultValue = "" }),
         ) { entry ->
             val uid = uidArg(entry.arguments?.getString("uid")).takeIf { it.isNotBlank() } ?: return@composable
             SiteVisitScreen(surveyUid = uid, onBack = { navController.popBackStack() })
-        }
-        composable(
-            Routes.OLD_LINKS,
-            arguments = listOf(navArgument("surveyId") { type = NavType.LongType }),
-        ) { entry ->
-            val id = entry.arguments?.getLong("surveyId") ?: return@composable
-            OldSurveyLinksScreen(surveyId = id, onBack = { navController.popBackStack() })
-        }
-        composable(Routes.FETCH_STATUS) {
-            FetchStatusScreen(onBack = { navController.popBackStack() })
         }
         composable(Routes.SETTINGS) {
             SettingsScreen(onBack = { navController.popBackStack() })

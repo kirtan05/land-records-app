@@ -39,7 +39,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.landrecords.app.R
 import com.landrecords.app.data.storage.BackupExport
-import com.landrecords.app.data.storage.HandoverExport
 import com.landrecords.app.data.sync.MergeEngine
 import com.landrecords.app.sync.Backfill
 import com.landrecords.app.ui.components.BlueprintHeader
@@ -68,7 +67,6 @@ fun SettingsScreen(onBack: () -> Unit) {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: ""
     }
     var exporting by remember { mutableStateOf(false) }
-    var handing by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
     var showPdfInfo by remember { mutableStateOf(false) }
     var reporting by remember { mutableStateOf(false) }
@@ -186,26 +184,6 @@ fun SettingsScreen(onBack: () -> Unit) {
                 // A diagnostic, so it hides behind a long-press: dad never needs it, and the one
                 // person who does knows where it is.
                 onLongClick = { confirmReplay = true },
-            )
-            NavRow(
-                label = if (handing) L("તૈયાર થઈ રહ્યું છે…", "Preparing…") else Lr(R.string.handover_gu, R.string.handover_en),
-                enabled = !handing,
-                onClick = {
-                    handing = true
-                    scope.launch {
-                        val r = HandoverExport.share(context)
-                        handing = false
-                        val msg = when {
-                            r == null -> "Couldn't build the handover"
-                            r.total == 0 -> "Nothing to hand over yet"
-                            // The recovered count is worth showing: it is the marks that
-                            // would have been lost silently without the backfill.
-                            r.backfilled > 0 -> "${HandoverExport.describe(r.counts)} (+${r.backfilled} recovered)"
-                            else -> HandoverExport.describe(r.counts)
-                        }
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                    }
-                },
             )
             NavRow(label = Lr(R.string.pdf_layout_gu, R.string.pdf_layout_en), onClick = { showPdfInfo = true })
 
