@@ -128,3 +128,6 @@ land.db-wal
 land.db-shm
 blobs/
 .land-state.json
+
+# Handover export: real family data, never commit
+handover-*.ndjson
