@@ -168,6 +168,9 @@ node packages/captcha/pdf/combine-survey-pdf.mjs Bhalej_174_P1   # staple one su
 `run-village-ircms.mjs` is resumable through `output/_state.json`; its log is at
 `output/village-run.log`.
 
+Another village: `... run-village-ircms.mjs --district=ANAND --taluka=Umreth --village=Bhalej` (survey list = the site's dropdown, cached in `data/catalog/village-surveys/`).
+Per-village state `output/_village-state/ircms-<Village>.json`, log `output/village-ircms-<Village>.log`; a WAF block page aborts with exit code 3.
+
 ---
 
 ## Gotchas

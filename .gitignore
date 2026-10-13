@@ -131,3 +131,7 @@ blobs/
 
 # Handover export: real family data, never commit
 handover-*.ndjson
+
+# ===== Runner output + per-village survey lists scraped from the portals (regenerable) =====
+output/
+data/catalog/village-surveys/

@@ -137,7 +137,7 @@ export async function downloadOrderBytes(ctx, form) {
 }
 
 // ---- shared per-case loop; openFn(c) returns the opened detail page ----
-export async function processCases(ctx, listPage, surveyKey, allCases, openFn, log = console.log) {
+export async function processCases(ctx, listPage, surveyKey, allCases, openFn, log = console.log, { village = 'Bharoda' } = {}) {
   const token = surveyToken(surveyKey);
   const dir = surveyDir(token);
   const seen = new Set();
@@ -146,7 +146,7 @@ export async function processCases(ctx, listPage, surveyKey, allCases, openFn, l
   let n = 0; const records = [];
   for (const c of cases) {
     n++;
-    const casePdf = join(dir, `Bharoda_SurveyNo_${token}_Case${n}.pdf`);
+    const casePdf = join(dir, `${village}_SurveyNo_${token}_Case${n}.pdf`);
     let rec;
     for (let attempt = 1; attempt <= 3; attempt++) {
       rec = { case_index: n, ...c, case_pdf: casePdf, order_pdf: '', order_downloaded: false, error: '' };
@@ -166,7 +166,7 @@ export async function processCases(ctx, listPage, surveyKey, allCases, openFn, l
         for (const f of orderForms) {
           k++;
           const suffix = orderForms.length > 1 ? `_Order${k}` : '_Order';
-          const orderPdf = join(dir, `Bharoda_SurveyNo_${token}_Case${n}${suffix}.pdf`);
+          const orderPdf = join(dir, `${village}_SurveyNo_${token}_Case${n}${suffix}.pdf`);
           const { buf, status, ctype } = await downloadOrderBytes(ctx, f);
           if (status === 200 && /pdf/i.test(ctype) && buf.slice(0, 4).toString() === '%PDF') {
             writeFileSync(orderPdf, buf);
