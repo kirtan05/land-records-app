@@ -1,0 +1,27 @@
+{
+  "note": "AnyRoR and iRCMS share one numeric cascade (district/taluka/village). iRCMS dropdown text is '<ENGLISH> : <Gujarati>'; the iRCMS runner matches the English half case-insensitively.",
+  "villages": [
+    {
+      "name": "Bhalej", "district": "ANAND", "taluka": "Umreth",
+      "codes": { "district": "15", "taluka": "03", "village": "027" },
+      "source": "data/jantri/crosswalk.csv; apps/android/app/src/main/assets/cascade/anand_15.json; assets/surveys/15_03_027.json; data/catalog/village-surveys/ircms-Bhalej.json (codes)",
+      "role": "known reference, already running"
+    },
+    {
+      "name": "Bharoda", "district": "ANAND", "taluka": "Umreth",
+      "codes": { "district": "15", "taluka": "03", "village": "029" },
+      "source": "data/jantri/crosswalk.csv; assets/surveys/15_03_029.json; docs/RUNBOOK-village-runs.md",
+      "role": "known reference (cross-check)"
+    },
+    {
+      "name": "Valetva", "district": "KHEDA", "taluka": "Nadiad",
+      "codes": { "district": "16", "taluka": "08", "village": "097" },
+      "source": "data/jantri/crosswalk.csv row VALETVA; apps/android/app/src/main/assets/cascade/16.json (iRCMS ServiceData cascade, taluka 08 Nadiad, village 097 Valetva); assets/surveys/16_08_097.json exists"
+    },
+    {
+      "name": "Chunel", "district": "KHEDA", "taluka": "Mahudha",
+      "codes": { "district": "16", "taluka": "09", "village": "032" },
+      "source": "data/jantri/crosswalk.csv row CHUNEL; apps/android/app/src/main/assets/cascade/16.json (taluka 09 Mahudha, village 032 Chunel)"
+    }
+  ]
+}

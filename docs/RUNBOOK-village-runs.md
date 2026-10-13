@@ -8,6 +8,15 @@ Bhalej.
 
 ## Check status
 
+One command for everything (progress per village, last log line of each run, live PIDs, disk use,
+last watchdog actions):
+
+```bash
+packages/captcha/runners/village-status.sh
+```
+
+The individual pieces, if you want them:
+
 ```bash
 node packages/captcha/runners/run-village-anyror.mjs --name=Bhalej --status   # no browser
 tail -f output/village-anyror-Bhalej.log
@@ -45,6 +54,30 @@ setsid nohup node packages/captcha/runners/run-village-ircms.mjs --district=ANAN
 ```
 
 A `flock` keeps the AnyRoR loop to one per village; a second start exits at once.
+
+## Unattended: the watchdog
+
+`packages/captcha/runners/village-watchdog.sh` babysits both portals so a run can go overnight.
+Every 5 minutes it checks whether an AnyRoR loop and an iRCMS run are alive (by `pgrep`, so runs
+started by hand count) and logs to `output/village-watchdog.log`. Queue on both portals: Bhalej,
+then Valetva (Kheda / Nadiad), then Chunel (Kheda / Mahudha). Codes are in
+`data/catalog/village-codes.json`.
+
+- A finished village (AnyRoR `remaining` 0, iRCMS "VILLAGE RUNNER DONE") hands over to the next one.
+- Exit code 3 (WAF block): wait 3 hours, restart the same village (it resumes from state). A third
+  block in one night halts that portal until a human looks. Other failures restart after 30 minutes,
+  also at most twice a night.
+- An iRCMS village whose dropdown name is not found (runner exit 1) is marked failed and skipped.
+- It never kills a run and never starts a second one on the same portal.
+
+```bash
+setsid nohup packages/captcha/runners/village-watchdog.sh >/dev/null 2>&1 &   # start (one instance, flock)
+packages/captcha/runners/village-watchdog.sh --dry                            # one check, prints what it would do
+pkill -f village-watchdog.sh                                                  # stop it; runs keep going
+```
+
+Its bookkeeping is in `output/_village-state/watchdog/` (delete a `*.failed` or `*.halt.*` file
+to let it try again).
 
 ## A village other than Bhalej
 
