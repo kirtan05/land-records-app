@@ -123,6 +123,8 @@ cd apps/android && ./gradlew :app:testDebugUnitTest   # the Kotlin half of the s
   the same rule in Kotlin: a record type counts as held only if this device holds the bytes it
   points at. Never accept a restore on a `SyncDb.fingerprint` comparison or a row-count diff.
 
+Village-wide scrapes (status, restart after a WAF block, other villages, deed-table caveat): `docs/RUNBOOK-village-runs.md`.
+
 ## Land data rules beyond the UI
 
 - **Jantri rates** (`data/jantri/`, `packages/jantri/`) are the ASR-2011 government rate with

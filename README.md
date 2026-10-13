@@ -10,9 +10,11 @@ WhatsApp, lose it in the scroll. This repository replaces that with a durable li
 records fetched once, identified canonically, stored in a visible folder tree, and
 readable on a phone.
 
-> **Scope note.** This is a personal family tool for records the family owns. It is not a
-> general-purpose scraper: the runners are deliberately slow, headed, and single-session,
-> and they abort on the first WAF block page rather than retrying.
+> **Scope note.** This is a personal family tool. It fetches records the family owns, and
+> the village runners fetch every parcel in a named village so the family can analyse its
+> own land in one place. It is not a general-purpose scraper: the runners are deliberately
+> slow, headed, and single-session, they abort on the first WAF block page rather than
+> retrying, and the data is never redistributed.
 
 [anyror]: https://anyror.gujarat.gov.in
 [ircms]: https://ircms.gujarat.gov.in
@@ -22,6 +24,7 @@ readable on a phone.
 ## Contents
 
 - [Repository layout](#repository-layout)
+- [Running a whole village](docs/RUNBOOK-village-runs.md)
 - [Quick start](#quick-start)
 - [The two halves](#the-two-halves)
 - [How a record becomes a PDF](#how-a-record-becomes-a-pdf)

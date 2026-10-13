@@ -47,7 +47,7 @@ console.log(`targets (${targets.length}): ${targets.join(', ')}${DRY ? '   [DRY 
 
 // ---- captcha solver: one long-lived python process, ~0.6 ms per solve ----
 const py = spawn(join(ROOT, 'packages/captcha/.venv/bin/python'),
-  [join(ROOT, 'packages/captcha/pipeline/4-infer.py'), '--serve'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  [join(ROOT, 'packages/captcha/pipeline/infer.py'), '--serve'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const pyLines = createInterface({ input: py.stdout });
 const pending = [];
 pyLines.on('line', (l) => pending.shift()?.(l));
