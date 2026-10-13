@@ -171,6 +171,55 @@ node packages/captcha/pdf/combine-survey-pdf.mjs Bhalej_174_P1   # staple one su
 Another village: `... run-village-ircms.mjs --district=ANAND --taluka=Umreth --village=Bhalej` (survey list = the site's dropdown, cached in `data/catalog/village-surveys/`).
 Per-village state `output/_village-state/ircms-<Village>.json`, log `output/village-ircms-<Village>.log`; a WAF block page aborts with exit code 3.
 
+### A whole village of AnyRoR integrated records
+
+```bash
+node packages/captcha/runners/run-village-anyror.mjs --max=3 --dry      # cascade + solve, never submit
+node packages/captcha/runners/run-village-anyror.mjs                    # Bhalej, one session of up to 300
+node packages/captcha/runners/run-village-anyror.mjs --district=15 --taluka=03 --village=029 --name=Bharoda
+node packages/captcha/runners/run-village-anyror.mjs --name=Bhalej --status   # summary only, no browser
+```
+
+Record type 8 only, for every option in the village's survey dropdown. It does not fetch entry
+scans, record type 6 or deeds. Per survey it writes the same files as `run-bhalej-full.mjs`
+to `output/<Name>_<TOKEN>/`: `anyror_<Name>_<TOKEN>.html`, `.json` (the label fields, the
+computerised-entry and deed grids as printed on the page, the entry index, and the current
+holders from `#grdKhata` as `owners` / `khatas` / `khata_no`, verbatim Gujarati), and
+`AnyRoR_<Name>_<TOKEN>_Integrated.pdf` via `applyCleanFormat`. `<TOKEN>` is `surveyToken()`.
+
+- **Survey list.** The dropdown is read once and cached at `data/catalog/village-surveys/<Name>.json`,
+  with each option's value and text kept verbatim. Pass `--refresh-catalog` to read it again. Bhalej
+  has 2,341 options; the app's `assets/surveys/15_03_027.json` has 2,342, and the extra one has
+  since left the dropdown.
+- **Resume.** `output/_village-state/<Name>.json` records `pending | done | failed | skipped` per
+  token, plus a `summary.remaining`. Surveys that already have all three files in `output/` count
+  as done. A survey whose INTEGRATED record and page bytes are both in `land.db`/`blobs/` is
+  skipped. A captcha or network failure is retried in a later session, up to 3 sessions. If the
+  site answers that the record does not exist, or the survey has left the dropdown, it is not
+  retried.
+- **Pacing** is the same as `run-anyror-auto.mjs`: headed `.chrome-profile-anyror-auto`, a fresh
+  cascade per survey, 8–14 s between surveys, at most 3 captcha solves per survey, and **exit 3 on
+  the first WAF block page**. Exit 4 means 5 errors in a row (site or network down).
+- **Log.** `output/village-anyror-<Name>.log` gets one tab-separated line per survey: time, raw
+  survey, token, status, elapsed, note.
+- **land.db.** Nothing here writes to `land.db`. `packages/sync/land.mjs` fetches straight into
+  the DB and has no command that imports `output/`. Ingesting a whole village would also make
+  `land.mjs fetch`/`watch` queue VF-7/12 and iRCMS for every survey, and `push` would sync all
+  of them to the phone. That needs a decision before anyone builds it.
+
+The loop runs sessions until the village is finished:
+
+```bash
+setsid nohup packages/captcha/runners/village-loop.sh >/dev/null 2>&1 &        # Bhalej
+setsid nohup packages/captcha/runners/village-loop.sh --name=Bharoda --village=029 >/dev/null 2>&1 &
+```
+
+It runs a session of 300, sleeps a random 45–75 minutes, and repeats. It stops when
+`summary.remaining` reaches 0. On exit 3 (WAF) it stops and does not retry; restart it by hand
+after a long wait. It also stops after 3 failing sessions in a row that make no progress. Its log,
+including each session's console output, goes to `output/village-loop-<Name>.log`. A `flock` keeps
+it to one loop per village.
+
 ---
 
 ## Gotchas
