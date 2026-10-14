@@ -27,7 +27,7 @@ pgrep -af 'village-loop|run-village'
 
 | | AnyRoR | iRCMS |
 |---|---|---|
-| Per-survey log | `output/village-anyror-<Name>.log` (tab-separated: time, raw survey, token, status, elapsed, note) | `output/village-ircms-<Village>.log` |
+| Per-survey log | `output/village-anyror-<Name>.log` (tab-separated: time, raw survey, token, status, elapsed, note; the note ends in `form=<how>`, see below) | `output/village-ircms-<Village>.log` |
 | Loop log | `output/village-loop-<Name>.log` | none |
 | State | `output/_village-state/<Name>.json` (`pending/done/failed/skipped` per token, `summary.remaining`) | `output/_village-state/ircms-<Village>.json` |
 | Output | `output/<Name>_<TOKEN>/` | under `output/` |
@@ -54,6 +54,22 @@ setsid nohup node packages/captcha/runners/run-village-ircms.mjs --district=ANAN
 ```
 
 A `flock` keeps the AnyRoR loop to one per village; a second start exits at once.
+
+## Replace a running AnyRoR loop (e.g. after editing the loop script)
+
+Kill only the loop's bash process, never its node runner, then start the new loop the usual way:
+
+```bash
+pgrep -af 'village-loop\.sh'          # confirm the PID is the loop
+kill <loop pid>
+setsid nohup packages/captcha/runners/village-loop.sh >/dev/null 2>&1 &
+```
+
+If a runner for that village is still mid-session, the new loop logs that it is waiting, waits for
+the runner to exit, pauses 15 to 25 minutes, then starts its own sessions. If the in-flight session
+ended on the WAF block page, the new loop stops with exit 3. Never edit `village-loop.sh` in place
+while a loop is running: bash reads a running script as it goes. Write a new file and `mv` it over.
+The runner is started fresh every session, so a runner edit takes effect at the next session.
 
 ## Unattended: the watchdog
 
@@ -85,6 +101,8 @@ AnyRoR takes numeric codes (the cascade's option values) plus a name used for fi
 
 ```bash
 node packages/captcha/runners/run-village-anyror.mjs --district=15 --taluka=03 --village=029 --name=Bharoda --max=3 --dry   # check first
+# trying a runner change beside a live run: own name (state, log, output dirs), the live catalogue, own Chrome profile
+node packages/captcha/runners/run-village-anyror.mjs --name=BhalejTest --catalog=Bhalej --profile=.chrome-profile-anyror-test --max=3 --dry
 setsid nohup packages/captcha/runners/village-loop.sh --district=15 --taluka=03 --village=029 --name=Bharoda >/dev/null 2>&1 &
 ```
 
@@ -101,8 +119,14 @@ Its survey list is the site's dropdown, cached in `data/catalog/village-surveys/
 
 ## How long it takes
 
-- **AnyRoR:** about 43 s per survey. Sessions of 300 surveys, then a random 45 to 75 minute
-  pause. Bhalej has 2,341 surveys, so roughly 1.5 days end to end.
+- **AnyRoR:** sessions of 300 surveys, then a random 15 to 25 minute pause, with 4 to 7 s between
+  surveys. The district, taluka and village are selected once per session. After each survey the
+  runner goes Back to the form and reloads it, which sends one request instead of the four-postback
+  cascade (`form=reload` in the per-survey log). If that does not give a usable form it does a full
+  cascade (`form=cascade`). Measured on 2026-10-14: the old runner took 35 s per survey (25.5 s fetch).
+  The new runner took 17 s with a full cascade on every survey (11 s fetch). The reload path should
+  be faster still, but it had not been timed against the live site yet. At 11 to 17 s per survey
+  plus the pauses, a 2,341-survey village takes roughly 10 to 14 hours.
 - **iRCMS:** about 7 surveys a minute. Bhalej takes about 6 hours.
 
 Run one village at a time per portal.

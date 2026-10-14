@@ -197,11 +197,16 @@ holders from `#grdKhata` as `owners` / `khatas` / `khata_no`, verbatim Gujarati)
   skipped. A captcha or network failure is retried in a later session, up to 3 sessions. If the
   site answers that the record does not exist, or the survey has left the dropdown, it is not
   retried.
-- **Pacing** is the same as `run-anyror-auto.mjs`: headed `.chrome-profile-anyror-auto`, a fresh
-  cascade per survey, 8–14 s between surveys, at most 3 captcha solves per survey, and **exit 3 on
-  the first WAF block page**. Exit 4 means 5 errors in a row (site or network down).
+- **Pacing:** headed `.chrome-profile-anyror-auto`, one tab, one session. The cascade (four
+  full-page postbacks) runs once per session. After each survey the runner goes Back to the form and
+  reloads it. The form page is `no-store`, so Back shows ERR_CACHE_MISS, and the reload re-POSTs the
+  postback that rendered the form. That one request brings back the form with the places still
+  selected and a new captcha. A full cascade is redone only when that fails. Waits are for the real
+  condition plus a 300–600 ms floor, with 4–7 s between surveys. At most 3 captcha solves per survey,
+  and **exit 3 on the first WAF block page**. Exit 4 means 5 errors in a row (site or network down).
 - **Log.** `output/village-anyror-<Name>.log` gets one tab-separated line per survey: time, raw
-  survey, token, status, elapsed, note.
+  survey, token, status, elapsed, note. The note ends in `form=reuse|reload|refresh|cascade`, which
+  says how the form was reached for that survey.
 - **land.db.** Nothing here writes to `land.db`. `packages/sync/land.mjs` fetches straight into
   the DB and has no command that imports `output/`. Ingesting a whole village would also make
   `land.mjs fetch`/`watch` queue VF-7/12 and iRCMS for every survey, and `push` would sync all
@@ -214,11 +219,12 @@ setsid nohup packages/captcha/runners/village-loop.sh >/dev/null 2>&1 &        #
 setsid nohup packages/captcha/runners/village-loop.sh --name=Bharoda --village=029 >/dev/null 2>&1 &
 ```
 
-It runs a session of 300, sleeps a random 45–75 minutes, and repeats. It stops when
+It runs a session of 300, sleeps a random 15–25 minutes, and repeats. It stops when
 `summary.remaining` reaches 0. On exit 3 (WAF) it stops and does not retry; restart it by hand
 after a long wait. It also stops after 3 failing sessions in a row that make no progress. Its log,
 including each session's console output, goes to `output/village-loop-<Name>.log`. A `flock` keeps
-it to one loop per village.
+it to one loop per village. A new loop first waits for any runner already running for the same
+village, so a loop can be replaced mid-session (see `docs/RUNBOOK-village-runs.md`).
 
 ---
 
