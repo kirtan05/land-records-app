@@ -148,3 +148,34 @@ that string. Survey `1` returned 227 rows, belonging to 404/1, 489/1, 86/1 and m
 Consumers must attribute each deed row by its own survey column and must not assume the rows
 belong to the survey the file is named after. The same applies to counts and totals: a
 per-file deed count is not a per-survey deed count.
+
+## Old-to-new survey map and monthly mutations (record types 5 and 7)
+
+`run-village-oldnew.mjs` (type 5, NEW SURVEY NO FROM OLD FOR PROMULGATED VILLAGE) and
+`run-village-mutations.mjs` (type 7, ENTRY LIST BY MONTH-YEAR) use the same profile,
+`.chrome-profile-anyror-auto`, as the village loop. **They must never run while a village loop,
+the watchdog, or any AnyRoR runner is alive.** Each checks before it opens a browser and exits 2
+listing what it found: a held `output/_village-state/*.loop.lock`, a live `village-loop.sh`,
+`village-watchdog.sh` (it starts loops on its own), `run-village-*.mjs`, `run-anyror-auto.mjs`,
+`run-bhalej-full.mjs`, `fetch-deeds.mjs`, `land.mjs`, or a Chrome on the profile. Stop the watchdog
+first (`pkill -f village-watchdog.sh`), let the loop finish, then run them one at a time.
+
+Pacing is the village runner's: record type, district, taluka and village once per session,
+Back + reload for the form, 300–600 ms after every page change, 4–7 s between targets, at most 3
+captcha tries per target, exit 3 on the first WAF block page with no retry. Old-to-new: run
+sessions of `--max=300` with 15–25 minutes between them. Mutations: once a month, last 3 months.
+
+```bash
+node packages/captcha/runners/run-village-oldnew.mjs --name=Bhalej --dry --max=1        # form + captcha, no submit
+node packages/captcha/runners/run-village-oldnew.mjs --name=Bhalej --max=300
+node packages/captcha/runners/run-village-mutations.mjs --name=Bhalej --dry --months=2026-09
+node packages/captcha/runners/run-village-mutations.mjs --name=Bhalej --diff            # monthly
+node packages/captcha/runners/run-village-mutations.mjs --name=Bhalej --diff-only       # no browser
+```
+
+`--name` resolves codes through `data/catalog/village-codes.json`. Outputs:
+`output/<Name>_oldnew/oldnew_<Name>.json`, `output/<Name>_mutations/<YYYY-MM>.json` (older
+versions in `_history/`), every page as served under `pages/`. State:
+`output/_village-state/{oldnew,mutations}-<Name>.json`. Exit 5 means the page did not match the
+parser (saved under `pages/`, nothing written). Status and open items:
+`docs/handoff-oldnew-mutations.md`.

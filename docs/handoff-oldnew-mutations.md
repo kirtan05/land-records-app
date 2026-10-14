@@ -1,7 +1,10 @@
 # Handoff: old-to-new survey and monthly mutation runners (2026-10-14)
 
-Status: design and findings only. No runner code is committed yet. No request was made to
-anyror.gujarat.gov.in while writing this (a live village loop held the only allowed profile).
+Status: both runners, the parsers and the guard are built and pass offline tests
+(`npm run test:runners`, 15 tests). None of it has touched the live site: no request was made to
+anyror.gujarat.gov.in while writing it (a live village loop held the only allowed profile). The
+result parsers and mock fixtures for types 5 and 7 are SYNTHETIC guesses until the pages below are
+captured; on a real page that does not fit, the runners save it and exit 5 instead of writing data.
 
 ## Record types found in the saved Rural page
 
@@ -41,7 +44,7 @@ unknown and must be captured once, after the village loop has finished:
 Captcha on this page is `#ContentPlaceHolder1_txt_captcha_1` (note the underscore), digits only.
 The existing runner's fallback selector `input[id*="captcha" i][type="text"]` covers it.
 
-## Planned design (not built yet)
+## Design (built)
 
 - `packages/anyror/rural-pages.mjs`: pure HTML parsers (no browser) shared by live and mock
   runs; header-driven column mapping; refuse with "layout unknown" rather than guess.
@@ -61,8 +64,22 @@ The existing runner's fallback selector `input[id*="captcha" i][type="text"]` co
 - Tests: `packages/anyror/test/*.test.mjs` and `packages/captcha/test/*.test.mjs` (`node --test`,
   the repo's convention from `packages/maps/test`).
 
+## Untested
+
+- `packages/captcha/runners/lib/anyror-live.mjs` has never driven a browser. It is ported from
+  `run-village-anyror.mjs`, but year/month selects, the result navigation and the grid pager
+  postback are assumptions.
+- Header keyword maps in `packages/anyror/rural-pages.mjs` (OLDNEW_SPEC, ENTRY_SPEC).
+- Not built: `--loop` sessions for oldnew (run `--max=300` sessions by hand with 15–25 min
+  between), and the per-entry type 4 / type 3 follow-up for parties.
+
 ## Next
 
-1. After the village loop and watchdog are stopped: one `--dry` run per runner captures items
-   1 and 3 above (form only, no submit); one `--max=1` captures 2 and 4.
-2. Finish the parsers against those pages, then add them as fixtures.
+1. Stop the watchdog and let the village loop finish (the runners refuse otherwise, exit 2).
+2. `node packages/captcha/runners/run-village-oldnew.mjs --name=Bhalej --dry --max=1` and
+   `node packages/captcha/runners/run-village-mutations.mjs --name=Bhalej --dry --months=2026-09`:
+   form only, captcha solved, never submitted. Read `output/<Name>_{oldnew,mutations}/pages/form.html`.
+3. Then `--max=1` (oldnew) and `--months=2026-09` (mutations) without `--dry`: one real submit each.
+   Exit 5 means the page is saved under `pages/` and the parser needs its headers.
+4. Copy those pages (no names: blank out party cells) into `packages/anyror/test/fixtures/`,
+   replace the SYNTHETIC ones, fix the specs, rerun `npm run test:runners`.
