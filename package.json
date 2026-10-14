@@ -17,10 +17,11 @@
     "test:sync": "node tools/identity/test-sync.mjs",
     "test:maps": "node --test packages/maps/test/*.test.mjs",
     "check:tokenizer": "node tools/identity/probe-tokenizer.mjs",
-    "verify": "npm test && npm run check:tokenizer && npm run test:maps",
+    "verify": "npm test && npm run check:tokenizer && npm run test:maps && npm run test:runners",
     "app:build": "cd apps/android && ./gradlew :app:assembleDebug",
     "app:test": "cd apps/android && ./gradlew :app:testDebugUnitTest",
-    "release:dry": "tools/release/release.sh --dry-run"
+    "release:dry": "tools/release/release.sh --dry-run",
+    "test:runners": "node --test packages/anyror/test/*.test.mjs packages/captcha/test/*.test.mjs"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.0.0-rc13",
