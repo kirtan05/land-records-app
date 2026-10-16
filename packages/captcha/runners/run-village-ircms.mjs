@@ -41,7 +41,8 @@ if (!legacy) {
 if (legacy) ensureOut();
 
 // Headed — iRCMS serves a FortiWeb block page to headless Chrome.
-const ctx = await chromium.launchPersistentContext(REPO+'/.chrome-profile-ircms', {
+// --profile=<dir> (relative to the repo) gives a parallel run its own Chrome profile.
+const ctx = await chromium.launchPersistentContext(REPO + '/' + (arg('profile') || '.chrome-profile-ircms'), {
   channel: 'chrome', headless: false, viewport: null,
   args: ['--window-size=1300,900', '--window-position=60,30', '--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble'],
 });

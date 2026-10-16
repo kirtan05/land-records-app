@@ -117,6 +117,17 @@ node packages/captcha/runners/run-village-ircms.mjs --district=ANAND --taluka=Um
 
 Its survey list is the site's dropdown, cached in `data/catalog/village-surveys/`.
 
+Parallel iRCMS runs need their own Chrome profile each: copy `.chrome-profile-ircms` to a new
+name before first use and pass `--profile=.chrome-profile-ircms-<village>`.
+
+**Non-revenue entries.** A case row reading `-----(PENDING) Next hearing date : NA` with parties
+`[NA]v/s[NA]` is a non-revenue note, not a case. Its detail tab only shows an alert ("... નોન-રેવન્યુ
+કેસ તરીકે થયેલ છે. Entered By :: <office>, Entered On :: <date>") and then closes itself. The runner
+saves that alert text as the record (`non_revenue`, `site_message` in `caseN.json`) and as the case
+PDF. There is no order. Before 2026-10-16 these failed with "Target page, context or browser has
+been closed". A survey whose cases all fail is now marked `error` and retried on the next run; it is
+not marked `done`.
+
 ## How long it takes
 
 - **AnyRoR:** sessions of 300 surveys, then a random 15 to 25 minute pause, with 4 to 7 s between
