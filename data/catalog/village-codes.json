@@ -22,6 +22,42 @@
       "name": "Chunel", "district": "KHEDA", "taluka": "Mahudha",
       "codes": { "district": "16", "taluka": "09", "village": "032" },
       "source": "data/jantri/crosswalk.csv row CHUNEL; apps/android/app/src/main/assets/cascade/16.json (taluka 09 Mahudha, village 032 Chunel)"
+    },
+    {
+      "name": "Jol", "district": "ANAND", "taluka": "Anand",
+      "codes": { "district": "15", "taluka": "04", "village": "014" },
+      "source": "apps/android/app/src/main/assets/cascade/anand_15.json (taluka 04, village 014)",
+      "role": "run 2026-10-15/16"
+    },
+    {
+      "name": "Kasor", "district": "ANAND", "taluka": "Anand",
+      "codes": { "district": "15", "taluka": "04", "village": "003" },
+      "source": "apps/android/app/src/main/assets/cascade/anand_15.json (taluka 04, village 003)",
+      "role": "tier-2 run, started 2026-10-16"
+    },
+    {
+      "name": "Tarnol", "district": "ANAND", "taluka": "Anand",
+      "codes": { "district": "15", "taluka": "04", "village": "007" },
+      "source": "apps/android/app/src/main/assets/cascade/anand_15.json (taluka 04, village 007)",
+      "role": "tier-2 run, started 2026-10-16"
+    },
+    {
+      "name": "Pansora", "district": "ANAND", "taluka": "Umreth",
+      "codes": { "district": "15", "taluka": "03", "village": "008" },
+      "source": "apps/android/app/src/main/assets/cascade/anand_15.json (taluka 03, village 008)",
+      "role": "tier-2 run, started 2026-10-16"
+    },
+    {
+      "name": "Alina", "district": "KHEDA", "taluka": "Mahudha",
+      "codes": { "district": "16", "taluka": "09", "village": "028" },
+      "source": "apps/android/app/src/main/assets/cascade/16.json (taluka 09, village 028)",
+      "role": "tier-2 run, started 2026-10-16"
+    },
+    {
+      "name": "Bhumel", "district": "KHEDA", "taluka": "Nadiad",
+      "codes": { "district": "16", "taluka": "08", "village": "093" },
+      "source": "apps/android/app/src/main/assets/cascade/16.json (taluka 08, village 093)",
+      "role": "tier-2 run, started 2026-10-16"
     }
   ]
 }
