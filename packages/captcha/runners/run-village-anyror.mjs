@@ -44,6 +44,7 @@
 // errors (network/site down — the loop tries again after its long pause) · 1 crash.
 import { chromium } from 'playwright-core';
 import { spawn } from 'node:child_process';
+import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, renameSync, appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -117,25 +118,64 @@ if (flag('status')) {
 }
 
 // ---------------------------------------------------------------------------- solver + browser (lazy)
-let py = null, solveFn = null;
+let py = null, solverSock = null, solveFn = null;
+const SOLVER_SOCK = arg('solver-sock', process.env.ANYROR_SOLVER_SOCK || '');
 function startSolver() {
   if (solveFn) return solveFn;
+  const parseSolve = (l) => {
+    const [text, conf] = String(l).split('\t');
+    if (text === 'ERR') throw new Error(`captcha solver: ${conf}`);
+    return { text, conf: +conf };
+  };
+  if (SOLVER_SOCK) {
+    let conn = null, buf = '', pending = [];
+    const failAll = (msg) => { while (pending.length) pending.shift()(`ERR\t${msg}`); };
+    const ensureConn = () => {
+      if (conn && !conn.destroyed) return Promise.resolve(conn);
+      return new Promise((resolve, reject) => {
+        const s = createConnection(SOLVER_SOCK);
+        solverSock = s;
+        buf = '';
+        s.once('connect', () => { conn = s; resolve(s); });
+        s.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          for (let nl; (nl = buf.indexOf('\n')) >= 0;) {
+            const line = buf.slice(0, nl).trimEnd();
+            buf = buf.slice(nl + 1);
+            pending.shift()?.(line);
+          }
+        });
+        s.on('error', (e) => {
+          if (conn !== s) reject(e);
+          failAll(e.message);
+        });
+        s.on('close', () => {
+          if (conn === s) conn = null;
+          failAll('solver socket closed');
+        });
+      });
+    };
+    solveFn = (b64) => Promise.race([
+      ensureConn().then((s) => new Promise((res) => { pending.push(res); s.write(`b64:${b64}\n`); })),
+      new Promise((res) => setTimeout(() => res('ERR\ttimeout'), 25000)),
+    ]).then(parseSolve);
+    return solveFn;
+  }
   const PY = join(ROOT, 'packages/captcha/.venv/bin/python');
   const INFER = join(ROOT, 'packages/captcha/pipeline/infer.py');
   const MODEL = join(ROOT, 'packages/captcha/model/anyror_cnn_real.onnx');
   for (const p of [PY, INFER, MODEL]) if (!existsSync(p)) { console.error(`missing: ${p} — see packages/captcha/README.md`); process.exit(1); }
-  py = spawn(PY, [INFER, '--serve'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  py = spawn(PY, [INFER, '--serve', '--threads', '1'], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, OMP_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1', MKL_NUM_THREADS: '1' },
+  });
   const pending = [];
   createInterface({ input: py.stdout }).on('line', (l) => pending.shift()?.(l));
   py.on('exit', (c) => { while (pending.length) pending.shift()(`ERR\tsolver exited ${c}`); });
   solveFn = (b64) => Promise.race([
     new Promise((res) => { pending.push(res); py.stdin.write(`b64:${b64}\n`); }),
     new Promise((res) => setTimeout(() => res('ERR\ttimeout'), 25000)),
-  ]).then((l) => {
-    const [text, conf] = String(l).split('\t');
-    if (text === 'ERR') throw new Error(`captcha solver: ${conf}`);
-    return { text, conf: +conf };
-  });
+  ]).then(parseSolve);
   return solveFn;
 }
 
@@ -170,6 +210,7 @@ async function browser() {
 }
 async function shutdown(code) {
   try { py?.stdin.end(); } catch { /* gone */ }
+  try { solverSock?.end(); } catch { /* gone */ }
   if (ctx) await ctx.close().catch(() => {});
   process.exit(code);
 }

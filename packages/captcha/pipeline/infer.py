@@ -42,7 +42,11 @@ import argparse
 import base64
 import csv
 import json
+import os
+import signal
+import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -56,6 +60,8 @@ DEFAULT_MODEL = ROOT / "model" / "anyror_cnn_real.onnx"
 
 class Solver:
     def __init__(self, model=DEFAULT_MODEL, threads=4):
+        if threads == 1:
+            cv2.setNumThreads(1)
         import onnxruntime as ort
         so = ort.SessionOptions()
         so.intra_op_num_threads = threads
@@ -121,39 +127,115 @@ class Solver:
         return out
 
 
+def solve_line(solver, line, lock=None):
+    p = line.strip()
+    if not p:
+        return None
+    try:
+        # a line is either a path, or `b64:<data>` (AnyRoR bakes the captcha
+        # into the page as a data URI, so the browser has the bytes already)
+        if lock is not None:
+            with lock:
+                if p.startswith("b64:"):
+                    text, conf = solver.solve_bytes(base64.b64decode(p[4:]))
+                else:
+                    text, conf = solver.solve_path(p)
+        else:
+            if p.startswith("b64:"):
+                text, conf = solver.solve_bytes(base64.b64decode(p[4:]))
+            else:
+                text, conf = solver.solve_path(p)
+        return f"{text}\t{conf:.4f}"
+    except Exception as e:  # never kill the server on one bad request
+        return f"ERR\t{e}"
+
+
+def serve_unix(solver, sock_path):
+    sock_file = Path(sock_path)
+    sock_file.parent.mkdir(parents=True, exist_ok=True)
+    if sock_file.exists() or sock_file.is_socket():
+        sock_file.unlink()
+
+    lock = threading.Lock()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_file))
+    os.chmod(sock_file, 0o600)
+    srv.listen(32)
+
+    stop = threading.Event()
+
+    def _handle_sig(_signum, _frame):
+        stop.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    def handle_client(conn):
+        try:
+            with conn, conn.makefile("r", encoding="utf-8", errors="replace") as rf, \
+                    conn.makefile("w", encoding="utf-8") as wf:
+                for line in rf:
+                    resp = solve_line(solver, line, lock)
+                    if resp is None:
+                        continue
+                    wf.write(resp + "\n")
+                    wf.flush()
+        except OSError:
+            pass
+
+    try:
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
+            t.start()
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            if sock_file.exists() or sock_file.is_socket():
+                sock_file.unlink()
+        except OSError:
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="*", help="PNG files to solve")
     ap.add_argument("--dir", help="solve every .png in this directory")
     ap.add_argument("--model", default=str(DEFAULT_MODEL))
-    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--bs", type=int, default=256)
     ap.add_argument("--csv", help="write file,pred,conf here")
     ap.add_argument("--serve", action="store_true",
                     help="read a path per line on stdin, print a prediction per line")
+    ap.add_argument("--unix-sock", help="listen on an AF_UNIX socket for newline-delimited requests")
     ap.add_argument("--eval", action="store_true", help="score against labels.csv in --dir")
     ap.add_argument("--split", choices=["train", "val", "test"],
                     help="with --eval, restrict to one split from <model>.split.json")
     ap.add_argument("--bench", action="store_true", help="report throughput")
     args = ap.parse_args()
 
-    solver = Solver(args.model, args.threads)
+    threads = args.threads if args.threads is not None else (1 if (args.serve or args.unix_sock) else 4)
+    solver = Solver(args.model, threads)
+
+    if args.unix_sock:
+        serve_unix(solver, args.unix_sock)
+        return
 
     if args.serve:
         for line in sys.stdin:
-            p = line.strip()
-            if not p:
-                continue
-            try:
-                # a line is either a path, or `b64:<data>` (AnyRoR bakes the captcha
-                # into the page as a data URI, so the browser has the bytes already)
-                if p.startswith("b64:"):
-                    text, conf = solver.solve_bytes(base64.b64decode(p[4:]))
-                else:
-                    text, conf = solver.solve_path(p)
-                print(f"{text}\t{conf:.4f}", flush=True)
-            except Exception as e:                       # never kill the server on one bad file
-                print(f"ERR\t{e}", flush=True)
+            resp = solve_line(solver, line)
+            if resp is not None:
+                print(resp, flush=True)
         return
 
     paths = [Path(p) for p in args.paths]
