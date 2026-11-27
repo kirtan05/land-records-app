@@ -47,7 +47,7 @@ import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, renameSync, appendFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { applyCleanFormat, PDF_OPTS } from '../../anyror/format.mjs';
 import { surveyToken, placeId } from '../../core/identity.mjs';
 import { REPO } from '../../core/repo-root.mjs';
@@ -67,6 +67,10 @@ const DIST = arg('district', '15'), TAL = arg('taluka', '03'), VIL = arg('villag
 const NAME = arg('name', 'Bhalej');
 const MAX = Math.max(0, +arg('max', 300) || 0);
 const FROM = Math.max(0, +arg('from', 0) || 0);
+const [JITTER_MIN, JITTER_MAX] = (() => {
+  const m = String(arg('jitter', process.env.ANYROR_JITTER || '2000-4000')).match(/^(\d+)-(\d+)$/);
+  return m ? [+m[1], Math.max(+m[1], +m[2])] : [2000, 4000];
+})();
 // English place names for the PDF header. Defaults only for Anand/Umreth; elsewhere the Gujarati
 // names read off the cascade are used unless --district-name/--taluka-name are given.
 const KNOWN = { '15': 'Anand', '15/03': 'Umreth' };
@@ -129,7 +133,11 @@ function startSolver() {
   };
   if (SOLVER_SOCK) {
     let conn = null, buf = '', pending = [];
-    const failAll = (msg) => { while (pending.length) pending.shift()(`ERR\t${msg}`); };
+    const settleNext = (line) => {
+      const entry = pending.shift();
+      if (entry && !entry.done) { entry.done = true; entry.res(line); }
+    };
+    const failAll = (msg) => { while (pending.length) settleNext(`ERR\t${msg}`); };
     const ensureConn = () => {
       if (conn && !conn.destroyed) return Promise.resolve(conn);
       return new Promise((resolve, reject) => {
@@ -142,7 +150,7 @@ function startSolver() {
           for (let nl; (nl = buf.indexOf('\n')) >= 0;) {
             const line = buf.slice(0, nl).trimEnd();
             buf = buf.slice(nl + 1);
-            pending.shift()?.(line);
+            settleNext(line);
           }
         });
         s.on('error', (e) => {
@@ -151,14 +159,28 @@ function startSolver() {
         });
         s.on('close', () => {
           if (conn === s) conn = null;
+          if (solverSock === s) solverSock = null;
           failAll('solver socket closed');
         });
       });
     };
-    solveFn = (b64) => Promise.race([
-      ensureConn().then((s) => new Promise((res) => { pending.push(res); s.write(`b64:${b64}\n`); })),
-      new Promise((res) => setTimeout(() => res('ERR\ttimeout'), 25000)),
-    ]).then(parseSolve);
+    solveFn = (b64) => new Promise((res) => {
+      const entry = { done: false, res };
+      const timer = setTimeout(() => {
+        if (!entry.done) { entry.done = true; res('ERR\ttimeout'); }
+      }, 25000);
+      ensureConn().then((s) => {
+        if (entry.done) return;
+        pending.push({
+          done: false,
+          res: (line) => { clearTimeout(timer); if (!entry.done) { entry.done = true; res(line); } },
+        });
+        s.write(`b64:${b64}\n`);
+      }).catch((e) => {
+        clearTimeout(timer);
+        if (!entry.done) { entry.done = true; res(`ERR\t${e.message}`); }
+      });
+    }).then(parseSolve);
     return solveFn;
   }
   const PY = join(ROOT, 'packages/captcha/.venv/bin/python');
@@ -180,6 +202,7 @@ function startSolver() {
 }
 
 let ctx = null, page = null, lastDialog = '';
+let blockedBogusReqs = 0;
 // Did the last accepted submit reach the detail page through a 302 from the btnGo POST? Only then
 // is the history entry before the detail page a form-render postback (safe to re-POST) rather than
 // the submit itself.
@@ -188,16 +211,31 @@ let lastSubmitRedirected = false;
 // submit from such a page: it would become the history entry Back + reload re-POSTs.
 let docFromGo = false, submitFromGo = false;
 const isGo = (r) => r.method() === 'POST' && /ContentPlaceHolder1(%24|\$)btnGo=/.test(r.postData() || '');
+const BOGUS_ASSET_RE = /\/LandRecordRural\.aspx\/(?:js|css|img|assets)\//i;
+async function installRoutes(target) {
+  // On /LandRecordRural.aspx/1000, relative <script src="js/..."> tags resolve to
+  // /LandRecordRural.aspx/js/*.js, causing ASP.NET to re-render and serve the entire 266 KB form
+  // page four times per form load. Fulfill them locally in 0 ms.
+  await target.route(BOGUS_ASSET_RE, (route) => {
+    blockedBogusReqs++;
+    const u = route.request().url();
+    const contentType = /\.css(?:$|\?)/i.test(u) ? 'text/css'
+      : /\.(?:png|jpe?g|gif|ico)(?:$|\?)/i.test(u) ? 'image/png'
+      : 'application/javascript';
+    return route.fulfill({ status: 200, contentType, body: '' });
+  });
+}
 async function browser() {
   if (page) return page;
   // Headed (the WAF fingerprints headless), own persistent profile — the same one run-anyror-auto uses.
-  ctx = await chromium.launchPersistentContext(join(ROOT, arg('profile', '.chrome-profile-anyror-auto')), {
+  ctx = await chromium.launchPersistentContext(resolve(ROOT, arg('profile', '.chrome-profile-anyror-auto')), {
     channel: 'chrome', headless: false, viewport: null,
     args: ['--window-size=1400,1000', '--window-position=0,0', '--no-first-run',
       '--no-default-browser-check', '--disable-session-crashed-bubble',
       // env ANYROR_CHROME_ARGS: extra space-separated Chrome flags (district-run.mjs sets low-overhead ones). Unset: none.
       ...(process.env.ANYROR_CHROME_ARGS || '').split(/\s+/).filter(Boolean)],
   });
+  await installRoutes(ctx);
   page = ctx.pages()[0] || (await ctx.newPage());
   page.on('dialog', async (d) => { lastDialog = d.message(); await d.dismiss().catch(() => {}); });
   page.on('request', (r) => {
@@ -446,19 +484,41 @@ const DETAIL_TIMEOUT = 150000;           // 302 → the detail page committed (n
 async function submitOutcome(navCount) {
   const t0 = Date.now();
   let formAt = 0;
-  for (;;) {
-    await page.waitForTimeout(200);
-    if (DETAIL_RE.test(page.url())) { await page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {}); return true; }
-    if (lastSubmitRedirected) {
-      if (Date.now() - t0 > DETAIL_TIMEOUT) throw new Error(`captcha accepted (302) but the detail page did not load in ${DETAIL_TIMEOUT / 1000} s`);
-      continue;
+  let wake = null;
+  const signal = () => { if (wake) { const w = wake; wake = null; w(); } };
+  const onNav = (f) => { if (f === page.mainFrame()) signal(); };
+  const onDom = () => signal();
+  const onDlg = () => signal();
+  page.on('framenavigated', onNav);
+  page.on('domcontentloaded', onDom);
+  page.on('dialog', onDlg);
+  try {
+    for (;;) {
+      if (DETAIL_RE.test(page.url())) {
+        await page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {});
+        return true;
+      }
+      if (lastSubmitRedirected) {
+        const elapsed = Date.now() - t0;
+        if (elapsed > DETAIL_TIMEOUT) throw new Error(`captcha accepted (302) but the detail page did not load in ${DETAIL_TIMEOUT / 1000} s`);
+        await new Promise((res) => { wake = res; setTimeout(signal, Math.min(500, Math.max(50, DETAIL_TIMEOUT - elapsed))); });
+        continue;
+      }
+      const landed = navCount() > 0 && await page.evaluate(() => document.readyState !== 'loading').catch(() => false);
+      if (landed || (navCount() === 0 && lastDialog)) {
+        formAt ||= Date.now();
+        // A rejected captcha alerts on load; a JS redirect to the detail page would follow within moments.
+        if ((lastDialog && Date.now() - formAt > 600) || Date.now() - formAt > 3000) return false;
+      } else if (Date.now() - t0 > SUBMIT_TIMEOUT) {
+        throw new Error(`no response to the submit in ${SUBMIT_TIMEOUT / 1000} s`);
+      }
+      const waitMs = formAt ? (lastDialog ? 150 : 500) : 500;
+      await new Promise((res) => { wake = res; setTimeout(signal, waitMs); });
     }
-    const landed = navCount() > 0 && await page.evaluate(() => document.readyState !== 'loading').catch(() => false);
-    if (landed || (navCount() === 0 && lastDialog)) {
-      formAt ||= Date.now();
-      // A rejected captcha alerts on load; a JS redirect to the detail page would follow within moments.
-      if ((lastDialog && Date.now() - formAt > 600) || Date.now() - formAt > 3000) return false;
-    } else if (Date.now() - t0 > SUBMIT_TIMEOUT) throw new Error(`no response to the submit in ${SUBMIT_TIMEOUT / 1000} s`);
+  } finally {
+    page.off('framenavigated', onNav);
+    page.off('domcontentloaded', onDom);
+    page.off('dialog', onDlg);
   }
 }
 
@@ -538,20 +598,11 @@ async function capture(s, place) {
   const tok = dirToken(s.token);
   const dir = join(OUT, tok);
   mkdirSync(dir, { recursive: true });
-  // The page is server-rendered; wait for it to finish loading (images for the PDF) and for the
-  // detail labels to be there, then the floor.
-  await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
+  // Wait for DOM + detail label + fonts (skip decorative header images hidden by applyCleanFormat).
+  await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
   await page.waitForSelector('#ContentPlaceHolder1_lblSurveyNo', { state: 'attached', timeout: 15000 }).catch(() => {});
-  await settle();
-  const rows = await page.evaluate(() => {
-    const g = document.getElementById('ContentPlaceHolder1_gvEntryResult');
-    if (!g) return [];
-    return Array.from(g.querySelectorAll("a[href*='Select$']")).map((a) => {
-      const m = a.getAttribute('href').match(/Select\$(\d+)/);
-      return m ? { index: +m[1], number: (a.textContent || '').trim(), red: /color:Red/i.test((a.getAttribute('style') || '').replace(/\s/g, '')) } : null;
-    }).filter(Boolean);
-  });
-  const meta = await page.evaluate(() => {
+  await page.evaluate(() => Promise.race([document.fonts?.ready, new Promise((r) => setTimeout(r, 2000))])).catch(() => {});
+  const { rows, meta, holders } = await page.evaluate((readOwnersFnSrc) => {
     const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
     const grab = (re) => (document.body.innerText.match(re) || [, ''])[1]?.trim() || '';
     const grid = (id) => {
@@ -559,7 +610,12 @@ async function capture(s, place) {
       if (!t) return [];
       return Array.from(t.rows).slice(1).map((r) => Array.from(r.cells).map((c) => clean(c.innerText))).filter((r) => r.some(Boolean));
     };
-    return {
+    const g = document.getElementById('ContentPlaceHolder1_gvEntryResult');
+    const rows = !g ? [] : Array.from(g.querySelectorAll("a[href*='Select$']")).map((a) => {
+      const m = a.getAttribute('href').match(/Select\$(\d+)/);
+      return m ? { index: +m[1], number: (a.textContent || '').trim(), red: /color:Red/i.test((a.getAttribute('style') || '').replace(/\s/g, '')) } : null;
+    }).filter(Boolean);
+    const meta = {
       // Display only — the site renders the LETTER પ where the digit ૫ belongs on this label.
       // Identity is the dropdown string's surveyToken, never this.
       survey_label: clean(document.getElementById('ContentPlaceHolder1_lblSurveyNo')?.innerText),
@@ -575,8 +631,9 @@ async function capture(s, place) {
       // The registered-deed table rides on this same page; it is read, never followed.
       deeds: grid('ContentPlaceHolder1_gvgarviProDet'),
     };
-  });
-  const holders = await page.evaluate(readOwners);
+    const holders = (0, eval)('(' + readOwnersFnSrc + ')')();
+    return { rows, meta, holders };
+  }, readOwners.toString());
   writeFileSync(join(dir, `anyror_${tok}.html`), await page.content());
   writeFileSync(join(dir, `anyror_${tok}.json`), JSON.stringify({
     survey: s.raw, survey_token: s.token, token: tok, option_value: s.value, place_id: PID, ...place,
@@ -585,7 +642,6 @@ async function capture(s, place) {
   }, null, 1));
   const pdfPath = join(dir, `AnyRoR_${tok}_Integrated.pdf`);
   await applyCleanFormat(page, meta.survey_label || s.raw.replace(/~~/g, '').trim(), place);
-  await page.waitForTimeout(300);
   await page.pdf({ path: pdfPath, ...PDF_OPTS });
   return { dir, entries: rows.length, deeds: meta.deeds.length, owners: holders.owners.length, area: meta.total_area };
 }
@@ -636,14 +692,18 @@ try {
       how = picked.how;
       log(`    form: ${how} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
       await settle();
+      const tSub = Date.now();
       const r = await solveAndSubmit(picked.value);
+      const subMs = Date.now() - tSub;
       if (r.dry) { surveyLog(s, 'dry', Date.now() - t0, `solve ${r.tries.join(',')} form=${how}`); consecutiveErrors = 0; }
       else if (r.ok) {
+        const tCap = Date.now();
         const c = await capture(s, place);
+        const capMs = Date.now() - tCap;
         Object.assign(rec, { status: 'done', via: 'fetch', at: ts(), elapsed_s: +((Date.now() - t0) / 1000).toFixed(1) });
         delete rec.why; delete rec.permanent;
         surveyLog(s, 'done', Date.now() - t0, `captcha ${r.tries.join(',')} entries=${c.entries} deeds=${c.deeds} owners=${c.owners} form=${how}`);
-        log(`  saved → output/${dirToken(s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'})`);
+        log(`  saved → output/${dirToken(s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'}, submit=${(subMs / 1000).toFixed(1)}s, cap=${(capMs / 1000).toFixed(1)}s)`);
         consecutiveErrors = 0;
       } else if (r.answered) {
         // The site answered about the record itself (e.g. no such record) — a fact, not a failure to ask.
@@ -677,11 +737,13 @@ try {
     } finally {
       if (!DRY) saveState(st);
     }
-    if (i < targets.length - 1) await page.waitForTimeout(4000 + Math.floor(Math.random() * 3000));   // 4–7 s, a polite visitor
+    if (i < targets.length - 1 && JITTER_MAX > 0) {
+      await page.waitForTimeout(JITTER_MIN + Math.floor(Math.random() * (JITTER_MAX - JITTER_MIN + 1)));
+    }
   }
   const end = summarize(st);
   log(`\nsession over: done ${end.done}, skipped ${end.skipped}, failed ${end.failed} (${end.failed_retryable} will be retried), remaining ${end.remaining}`);
-  log(`form state: ${Object.entries(formStats).map(([k, v]) => `${k} ${v}`).join(', ')}`);
+  log(`form state: ${Object.entries(formStats).map(([k, v]) => `${k} ${v}`).join(', ')}, bogus_blocked=${blockedBogusReqs}`);
 } catch (e) {
   if (e.blocked || (page && await isBlocked())) { log('WAF BLOCK — stopping. Do not retry; wait it out.'); exitCode = 3; }
   else { console.error(e.stack || e.message); exitCode = 1; }
