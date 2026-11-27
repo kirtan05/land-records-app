@@ -154,7 +154,9 @@ async function browser() {
   ctx = await chromium.launchPersistentContext(join(ROOT, arg('profile', '.chrome-profile-anyror-auto')), {
     channel: 'chrome', headless: false, viewport: null,
     args: ['--window-size=1400,1000', '--window-position=0,0', '--no-first-run',
-      '--no-default-browser-check', '--disable-session-crashed-bubble'],
+      '--no-default-browser-check', '--disable-session-crashed-bubble',
+      // env ANYROR_CHROME_ARGS: extra space-separated Chrome flags (district-run.mjs sets low-overhead ones). Unset: none.
+      ...(process.env.ANYROR_CHROME_ARGS || '').split(/\s+/).filter(Boolean)],
   });
   page = ctx.pages()[0] || (await ctx.newPage());
   page.on('dialog', async (d) => { lastDialog = d.message(); await d.dismiss().catch(() => {}); });
@@ -187,10 +189,12 @@ const blockedError = () => Object.assign(new Error('WAF block page'), { blocked:
  */
 async function postback(action, cond, condArg) {
   const nav = page.waitForEvent('framenavigated', { predicate: (f) => f === page.mainFrame(), timeout: 45000 })
-    .then(() => page.waitForLoadState('domcontentloaded', { timeout: 45000 })).catch(() => {});
+    .then(() => page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {})).then(() => true, () => false);
   await action().catch(() => {});        // a postback can destroy the context mid-evaluate
-  await nav;
+  const navigated = await nav;
   if (await isBlocked()) throw blockedError();
+  // No new document: `cond` (which needs one) cannot come true — fail now rather than wait 30 s more.
+  if (!navigated) throw new Error('postback: no navigation within 45 s');
   // One retry only for a context destroyed mid-wait; a timeout means the condition never came.
   if (cond) await page.waitForFunction(cond, condArg, { timeout: 30000 }).catch(async (e) => {
     if (/timeout/i.test(e.message)) throw e;
@@ -389,21 +393,32 @@ async function refreshCaptcha() {
 /**
  * After the click: the detail page (accepted) or the form again (rejected / answered). Polls the
  * page; nothing here touches the network.
+ *
+ * Since Nov 2026 the detail page (it now carries a Jantri grid) is served ~21 s after the btnGo
+ * 302, and far later when the site is loaded. The 302 to InfoSurveyNoDetail IS the acceptance:
+ * once it is seen, wait for the detail page and never treat the wait as a rejection (a captcha
+ * refresh posted then would abort the accepted fetch). Throws, instead of returning false, when
+ * no answer comes: nothing on the page can change without one.
  */
+const SUBMIT_TIMEOUT = 90000;            // btnGo POST → its response (a 302 or the form)
+const DETAIL_TIMEOUT = 150000;           // 302 → the detail page committed (normal: ~21 s)
 async function submitOutcome(navCount) {
   const t0 = Date.now();
   let formAt = 0;
-  while (Date.now() - t0 < 90000) {
+  for (;;) {
     await page.waitForTimeout(200);
     if (DETAIL_RE.test(page.url())) { await page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {}); return true; }
+    if (lastSubmitRedirected) {
+      if (Date.now() - t0 > DETAIL_TIMEOUT) throw new Error(`captcha accepted (302) but the detail page did not load in ${DETAIL_TIMEOUT / 1000} s`);
+      continue;
+    }
     const landed = navCount() > 0 && await page.evaluate(() => document.readyState !== 'loading').catch(() => false);
     if (landed || (navCount() === 0 && lastDialog)) {
       formAt ||= Date.now();
       // A rejected captcha alerts on load; a JS redirect to the detail page would follow within moments.
       if ((lastDialog && Date.now() - formAt > 600) || Date.now() - formAt > 3000) return false;
-    }
+    } else if (Date.now() - t0 > SUBMIT_TIMEOUT) throw new Error(`no response to the submit in ${SUBMIT_TIMEOUT / 1000} s`);
   }
-  return false;
 }
 
 /** Up to MAX_CAPTCHA_TRIES solves, one per page state. `value` is the survey option to submit. */
@@ -436,7 +451,7 @@ async function solveAndSubmit(value) {
       await page.click('#ContentPlaceHolder1_btnGo', { noWaitAfter: true, timeout: 20000 });
       if (await submitOutcome(() => navs)) { log(`    → accepted`); return { ok: true, tries }; }
     } finally { page.off('framenavigated', onNav); }
-    log(`    → rejected${lastDialog ? ` ("${lastDialog.split('\n')[0].slice(0, 70)}")` : ''}`);
+    log(`    → rejected${lastDialog ? ` ("${lastDialog.split('\n')[0].slice(0, 70)}")` : ' (no alert)'}`);
     if (lastDialog && ANSWER_DIALOG.test(lastDialog)) return { ok: false, answered: lastDialog.replace(/\s+/g, ' ').trim().slice(0, 200), tries };
     if (await isBlocked()) throw blockedError();
     await jitter(1500);
