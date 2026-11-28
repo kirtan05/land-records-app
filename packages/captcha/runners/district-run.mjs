@@ -10,7 +10,7 @@
 //   node packages/captcha/runners/district-run.mjs --stop        # drain: kill loops (not runners), wait for runners, exit
 //   node packages/captcha/runners/district-run.mjs --stop --now  # also SIGTERM the node runners
 //
-// Options: --workers=N (persisted; changeable on restart) · --only=Name[,Name] (restrict the queue) ·
+// Options: --workers=N (persisted; changeable on restart) · --only=Name[,Name] · --skip=Name[,Name] ·
 //   --runner-arg=<flag> (repeatable, or everything after `--`: passed to the loop/runner, e.g. --max=3) ·
 //   --stagger=SEC (min gap between two launches, default 30) · --display=N (default 90) ·
 //   --workers-per-chrome=N (default 4) · --proxy=<url> · --proxies=<p1,p2,...> (e.g. direct,socks5://127.0.0.1:1088) ·
@@ -69,7 +69,8 @@ const opts = dd >= 0 ? argv.slice(0, dd) : argv;
 const arg = (k, d) => { const v = opts.findLast((a) => a.startsWith(`--${k}=`)); return v ? v.slice(k.length + 3) : d; };
 const flag = (k) => opts.includes(`--${k}`);
 const PASS = [...opts.filter((a) => a.startsWith('--runner-arg=')).map((a) => a.slice(13)), ...(dd >= 0 ? argv.slice(dd + 1) : [])];
-const ONLY = arg('only') ? new Set(arg('only').split(',')) : null;
+const ONLY = arg('only') ? new Set(arg('only').split(',').filter(Boolean)) : null;
+const SKIP = arg('skip') ? new Set(arg('skip').split(',').filter(Boolean)) : null;
 const NO_OFFLOAD = flag('no-offload'), OFFLOAD_EXISTING = flag('offload-existing');
 const ISOLATED_CHROME = flag('isolated-chrome'), LEGACY_LOOP = flag('legacy-loop');
 const SHARED_DISP = +arg('display', 90) || 90;
@@ -525,9 +526,10 @@ function maybeOffload() {
   });
 }
 
-export function pickNextVillage(villages, { only = null, now = Date.now(), maxPartial = Infinity } = {}) {
+export function pickNextVillage(villages, { only = null, skip = null, now = Date.now(), maxPartial = Infinity } = {}) {
   const eligible = villages.filter((x) => x.status === 'pending'
     && (!only || only.has(x.name))
+    && (!skip || !skip.has(x.name))
     && !x.external
     && (!x.retry_after || Date.parse(x.retry_after) <= now));
   if (!eligible.length) return null;
@@ -647,7 +649,7 @@ async function tick() {
   }
   if (!slot) return;
   const { k, g } = slot;
-  const v = pickNextVillage(Q.villages, { only: ONLY, now, maxPartial: Q.target_workers + 2 });
+  const v = pickNextVillage(Q.villages, { only: ONLY, skip: SKIP, now, maxPartial: Q.target_workers + 2 });
   if (!v) return;
   // A village whose loop is alive outside the orchestrator: skip it.
   if (pgrep('village-loop\\.sh').some((p) => nameOf(p) === v.name) || pgrep('run-village-anyror\\.mjs').some((p) => nameOf(p) === v.name)) {
@@ -708,7 +710,7 @@ async function main() {
     const sim = Q.villages.map((v) => (v.status === 'running' && !alive(v.pid) ? { ...v, status: 'pending' } : { ...v }));
     const next = [];
     for (let i = 0; i < N; i++) {
-      const pick = pickNextVillage(sim, { only: ONLY, now: Date.now(), maxPartial: N + 2 });
+      const pick = pickNextVillage(sim, { only: ONLY, skip: SKIP, now: Date.now(), maxPartial: N + 2 });
       if (!pick) break;
       pick.status = 'running';
       next.push(pick);
@@ -760,7 +762,7 @@ async function main() {
   }
   adopt();
   saveQueue();
-  log(`district-run started (pid ${process.pid}) — worker target ${Q.target_workers}${MULTI_IP ? ` (proxies: ${PROXIES.map((_, i) => `g${i + 1}=${proxyLabel(i + 1)}`).join(', ')})` : ''}${ONLY ? `, only ${[...ONLY].join(',')}` : ''}${PASS.length ? `, runner args ${PASS.join(' ')}` : ''}; ${Q.villages.filter((v) => v.status === 'pending').length} pending`);
+  log(`district-run started (pid ${process.pid}) — worker target ${Q.target_workers}${MULTI_IP ? ` (proxies: ${PROXIES.map((_, i) => `g${i + 1}=${proxyLabel(i + 1)}`).join(', ')})` : ''}${ONLY ? `, only ${[...ONLY].join(',')}` : ''}${SKIP ? `, skip ${[...SKIP].join(',')}` : ''}${PASS.length ? `, runner args ${PASS.join(' ')}` : ''}; ${Q.villages.filter((v) => v.status === 'pending').length} pending`);
 
   let stopReq = 0;
   const onStop = (now) => () => { stopReq++; drain(now || stopReq > 1); };

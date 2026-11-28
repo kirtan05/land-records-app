@@ -262,6 +262,12 @@ async function getSharedBrowser() {
   return { mode: 'persistent', browser: null, persistentCtx };
 }
 
+export const describeBlockedHtml = (html) => {
+  const s = String(html || '');
+  const title = ((s.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '').replace(/\s+/g, ' ').trim();
+  const body = (s.match(/<body[^>]*>([\s\S]*)/i) || [, s])[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+  return `title="${title}" snippet="${body}" len=${s.length}`;
+};
 export const isBlockedHtml = (html) => {
   const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
   const body = (html.match(/<body[^>]*>([\s\S]*)/i) || [, html])[1].replace(/<[^>]+>/g, ' ').slice(0, 600);
@@ -280,7 +286,7 @@ export const extractAlertFromHtml = (html) => {
   return '';
 };
 export const classifyFetchError = classifyNetError;
-const blockedError = () => Object.assign(new Error('WAF block page'), { blocked: true });
+const blockedError = (detail = '') => Object.assign(new Error(detail ? `WAF block page (${detail})` : 'WAF block page'), { blocked: true });
 
 const SEL = {
   type: '#ContentPlaceHolder1_drpLandRecord', district: '#ContentPlaceHolder1_ddlDistrict',
@@ -372,16 +378,19 @@ function createLane(id, formStats) {
   const jitter = (ms) => page.waitForTimeout(ms + Math.floor(Math.random() * ms * 0.5));
   const settle = () => page.waitForTimeout(300 + Math.floor(Math.random() * 300));
   const waitMs = (ms) => page ? page.waitForTimeout(ms) : new Promise((r) => setTimeout(r, ms));
-  const isBlocked = () => page ? page.evaluate(
-    () => /blocked|fortiweb|attack|denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 400)),
-  ).catch(() => false) : Promise.resolve(false);
+  const isBlocked = () => page ? page.evaluate(() => {
+    const t = String(document.title || '').replace(/\s+/g, ' ').trim();
+    const b = String(document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+    if (!/blocked|fortiweb|attack|denied/i.test(`${t} ${b.slice(0, 400)}`)) return '';
+    return `page title="${t}" snippet="${b.slice(0, 140)}" url=${location.pathname}`;
+  }).catch(() => '') : Promise.resolve('');
 
   async function postback(action, cond, condArg) {
     const nav = page.waitForEvent('framenavigated', { predicate: (f) => f === page.mainFrame(), timeout: 45000 })
       .then(() => page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {})).then(() => true, () => false);
     await action().catch(() => {});
     const navigated = await nav;
-    if (await isBlocked()) throw blockedError();
+    { const blk = await isBlocked(); if (blk) throw blockedError(blk); }
     if (!navigated) throw new Error('postback: no navigation within 45 s');
     if (cond) await page.waitForFunction(cond, condArg, { timeout: 30000 }).catch(async (e) => {
       if (/timeout/i.test(e.message)) throw e;
@@ -399,7 +408,7 @@ function createLane(id, formStats) {
       await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
       await go();
     });
-    if (await isBlocked()) throw blockedError();
+    { const blk = await isBlocked(); if (blk) throw blockedError(blk); }
     await settle();
     for (const [sel, v, next] of [[SEL.type, LAND, SEL.district], [SEL.district, DIST, SEL.taluka], [SEL.taluka, TAL, SEL.village], [SEL.village, VIL, SEL.survey]]) {
       if (await page.evaluate(valueIs, [sel, v, next]).catch(() => false)) continue;
@@ -478,7 +487,7 @@ function createLane(id, formStats) {
       if (classifyFetchError(res.error) === 'drop') {
         try {
           await page.goto(ANYROR_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
-          if (await isBlocked()) throw blockedError();
+          { const blk = await isBlocked(); if (blk) throw blockedError(blk); }
           needFresh = true;
           throw new Error(`fetch dropped (recovered on probe): ${res.error}`);
         } catch (ge) {
@@ -495,7 +504,9 @@ function createLane(id, formStats) {
       }
       throw new Error(res.error);
     }
-    if (res.status === 403 || res.status === 429 || isBlockedHtml(res.html)) throw blockedError();
+    if (res.status === 403 || res.status === 429 || isBlockedHtml(res.html)) {
+      throw blockedError(`fetch status=${res.status} ${describeBlockedHtml(res.html)}`);
+    }
     return res;
   }
 
@@ -538,12 +549,12 @@ function createLane(id, formStats) {
       await page.goBack({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
       await page.waitForURL((u) => !DETAIL_RE.test(u.href), { timeout: 10000 }).catch(() => {});
       await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-      if (await isBlocked()) throw blockedError();
+      { const blk = await isBlocked(); if (blk) throw blockedError(blk); }
       r = await formReady();
       if (r === true) { await settle(); formStats.back++; return 'back'; }
       if (/^chrome-error:/.test(page.url())) {
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-        if (await isBlocked()) throw blockedError();
+        { const blk = await isBlocked(); if (blk) throw blockedError(blk); }
         r = await formReady();
         if (r === true) { await settle(); formStats.reload++; return 'reload'; }
       }
@@ -687,7 +698,7 @@ function createLane(id, formStats) {
       } finally { page.off('framenavigated', onNav); }
       log(`${prefix}    → rejected${lastDialog ? ` ("${lastDialog.split('\n')[0].slice(0, 70)}")` : ' (no alert)'}`);
       if (lastDialog && ANSWER_DIALOG.test(lastDialog)) return { ok: false, answered: lastDialog.replace(/\s+/g, ' ').trim().slice(0, 200), tries };
-      if (await isBlocked()) throw blockedError();
+      { const blk = await isBlocked(); if (blk) throw blockedError(blk); }
       await jitter(1500);
       await refreshCaptcha();
     }
@@ -1006,7 +1017,7 @@ async function main() {
         log(`\n${lane.prefix}[${i + 1}/${targets.length}] ${s.raw.replace(/~~/g, '').trim()}  (${s.token})`);
         try {
           await lane.ensurePage();
-          if (await lane.isBlocked()) throw blockedError();
+          { const blk = await lane.isBlocked(); if (blk) throw blockedError(blk); }
           const picked = await lane.selectSurvey(s, await lane.ensureForm());
           how = picked.how;
           log(`${lane.prefix}    form: ${how} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
@@ -1039,10 +1050,11 @@ async function main() {
             consecutiveErrors++;
           }
         } catch (e) {
-          const blocked = e.blocked || (await lane.isBlocked());
-          if (blocked) {
-            surveyLog(s, 'waf-block', Date.now() - t0, 'session aborted');
-            log(`${lane.prefix}WAF BLOCK — stopping the session. Do not retry; wait it out.`);
+          const blk = e.blocked ? e.message : await lane.isBlocked();
+          if (blk) {
+            const detail = String(blk).slice(0, 220);
+            surveyLog(s, 'waf-block', Date.now() - t0, detail);
+            log(`${lane.prefix}WAF BLOCK (${detail}) — stopping the session. Do not retry; wait it out.`);
             exitCode = 3;
             aborted = true;
             break;
@@ -1099,8 +1111,9 @@ async function main() {
     log(`\nsession over: done ${end.done}, skipped ${end.skipped}, failed ${end.failed} (${end.failed_retryable} will be retried), remaining ${end.remaining}`);
     log(`form state: ${Object.entries(formStats).map(([k, v]) => `${k} ${v}`).join(', ')}, bogus_blocked=${blockedBogusReqs}`);
   } catch (e) {
-    if (e.blocked || (await Promise.all(lanes.map((l) => l.isBlocked()))).some(Boolean)) {
-      log('WAF BLOCK — stopping. Do not retry; wait it out.');
+    const laneBlk = (await Promise.all(lanes.map((l) => l.isBlocked()))).find(Boolean);
+    if (e.blocked || laneBlk) {
+      log(`WAF BLOCK (${e.blocked ? e.message : laneBlk}) — stopping. Do not retry; wait it out.`);
       exitCode = 3;
     } else if (e.offline || classifyNetError(e.message) === 'offline' || !(await hasInternet())) {
       log('Network offline during startup — ending session (exit 4).');

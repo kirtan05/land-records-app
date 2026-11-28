@@ -12,12 +12,14 @@
 //
 // Options: --workers=N (default 4) · --only=Name[,Name] · --max-session=N (default 400) ·
 //   --stagger=SEC (default 20) · --display=N (default 95) · --workers-per-chrome=N (default 1) ·
-//   --proxy=<url> · --clear-halt.
+//   --proxy=<url> · --clear-halt · --no-offload.
 //
 // WAF (runner exit 3): blocks.log line, 3 h global cooldown, worker target -> max(1, N-2),
 //   >3 blocks in 24 h -> output/_district_ircms/HALT.
 // Site/network down (exit 4): 15 min global launch pause (no attempt burned).
 // Dropdown name mismatch (exit 2): village marked failed (skipped).
+// Village finished -> drive-offload-ircms.sh <Name> <DISTRICT_EN> <Taluka_en> <Village_en> (keeps JSONs, archives PDFs).
+// Disk: < 12 GB free on the repo filesystem -> no new villages.
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync, openSync,
   statSync, cpSync, unlinkSync } from 'node:fs';
@@ -39,13 +41,15 @@ const HALT = join(D, 'HALT');
 const LOCK = join(D, 'orchestrator.lock');
 const PIDF = join(D, 'orchestrator.pid');
 const RUNNER = join(ROOT, 'packages/captcha/runners/run-village-ircms.mjs');
+const OFFLOAD = join(ROOT, 'packages/captcha/runners/drive-offload-ircms.sh');
 const CASCADES = ['apps/android/app/src/main/assets/cascade/anand_15.json', 'apps/android/app/src/main/assets/cascade/16.json'];
 const BASE_PROFILE = existsSync(join(ROOT, '.chrome-profile-ircms')) ? '.chrome-profile-ircms' : '.chrome-profile-anyror-auto';
 const CHROME_BIN = process.env.IRCMS_CHROME_BIN || '/opt/google/chrome/chrome';
 const DEFAULT_CHROME_ARGS = '--disable-gpu --disable-extensions --mute-audio --renderer-process-limit=2 --disable-background-networking --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-sync --ozone-platform=x11';
 
 const H = 3600e3, MIN = 60e3;
-const COOLDOWN_MS = 3 * H, RETRY_MS = 30 * MIN, MAX_ATTEMPTS = 3;
+const COOLDOWN_MS = 3 * H, RETRY_MS = 30 * MIN, MAX_ATTEMPTS = 3, OFFLOAD_RETRY_MS = 30 * MIN;
+const MIN_FREE = 12 * 1024 ** 3;
 const TICK_MS = 20e3;
 
 const argv = process.argv.slice(2);
@@ -55,6 +59,7 @@ const arg = (k, d) => { const v = opts.findLast((a) => a.startsWith(`--${k}=`));
 const flag = (k) => opts.includes(`--${k}`);
 const PASS = [...opts.filter((a) => a.startsWith('--runner-arg=')).map((a) => a.slice(13)), ...(dd >= 0 ? argv.slice(dd + 1) : [])];
 const ONLY = arg('only') ? new Set(arg('only').split(',')) : null;
+const NO_OFFLOAD = flag('no-offload');
 const SHARED_DISP = +arg('display', 95) || 95;
 const WORKERS_PER_CHROME = Math.max(1, +arg('workers-per-chrome', 1) || 1);
 const MAX_SESSION = Math.max(1, +arg('max-session', 400) || 400);
@@ -83,6 +88,8 @@ const cdpPort = (g) => 9230 + g;
 const cdpUrl = (g) => `http://127.0.0.1:${cdpPort(g)}`;
 const sharedProfileFor = (g) => `.chrome-profile-ircms-shared-${g}`;
 const fmtDur = (ms) => { if (ms <= 0) return '0m'; const m = Math.round(ms / MIN); return m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m` : `${m}m`; };
+const freeBytes = () => { try { return +execFileSync('df', ['--output=avail', '-B1', ROOT], { encoding: 'utf8' }).trim().split('\n').pop(); } catch { return Infinity; } };
+const gb = (b) => `${(b / 1024 ** 3).toFixed(1)} GB`;
 
 // ---------------------------------------------------------------------------- queue
 function catalogNames() {
@@ -125,6 +132,7 @@ function refreshCounts(v) {
       v.status = 'done';
       v.finished_at ||= ts();
     }
+    if (v.status === 'done') v.offload ||= 'pending';
   }
 }
 function loadQueue() {
@@ -172,7 +180,7 @@ function status() {
   const orch = alive(pid) && cmdline(pid).some((a) => a.endsWith('district-ircms.mjs'));
   const now = Date.now();
   console.log(`== district-ircms ${new Date().toLocaleString('en-GB')} ==  orchestrator: ${orch ? `running (pid ${pid})` : 'NOT running'}${existsSync(HALT) ? '   !! HALT: ' + readFileSync(HALT, 'utf8').trim() : ''}`);
-  console.log(`worker target ${Q.target_workers ?? '-'}   cooldown ${Q.cooldown_until && Date.parse(Q.cooldown_until) > now ? 'remaining ' + fmtDur(Date.parse(Q.cooldown_until) - now) : 'none'}${Q.site_pause_until && Date.parse(Q.site_pause_until) > now ? '   site-pause ' + fmtDur(Date.parse(Q.site_pause_until) - now) : ''}${Q.network_offline ? '   network OFFLINE (since ' + Q.network_offline + ')' : ''}   blocks so far ${Q.block_events.length} (24 h: ${Q.block_events.filter((b) => now - Date.parse(b) < 24 * H).length})`);
+  console.log(`worker target ${Q.target_workers ?? '-'}   cooldown ${Q.cooldown_until && Date.parse(Q.cooldown_until) > now ? 'remaining ' + fmtDur(Date.parse(Q.cooldown_until) - now) : 'none'}${Q.site_pause_until && Date.parse(Q.site_pause_until) > now ? '   site-pause ' + fmtDur(Date.parse(Q.site_pause_until) - now) : ''}${Q.network_offline ? '   network OFFLINE (since ' + Q.network_offline + ')' : ''}   blocks so far ${Q.block_events.length} (24 h: ${Q.block_events.filter((b) => now - Date.parse(b) < 24 * H).length})   disk free ${gb(freeBytes())}`);
   console.log('');
   console.log('wkr disp village                   surveys        last log');
   const running = Q.villages.filter((v) => v.status === 'running').sort((a, b) => a.worker - b.worker);
@@ -182,15 +190,18 @@ function status() {
     console.log(`w${String(v.worker).padEnd(2)} :${SHARED_DISP}  ${v.name.padEnd(24)} ${`${v.surveys_done ?? 0}/${v.surveys_total ?? '?'}`.padEnd(14)} ${l.age.padStart(6)} ago${up}  ${l.text}`);
   }
   if (!running.length) console.log('(no worker running)');
+  const off = Q.villages.find((v) => v.offload === 'running');
+  if (off) console.log(`offload running: ${off.name}`);
   const c = {}; for (const v of Q.villages) c[v.status] = (c[v.status] || 0) + 1;
+  const doneNotOff = Q.villages.filter((v) => v.status === 'done').length;
   const names = startedNames();
   const r1 = surveysSince(names, now - H), r6 = surveysSince(names, now - 6 * H) / 6;
   const known = Q.villages.filter((v) => v.surveys_total);
   const avg = known.length ? known.reduce((s, v) => s + v.surveys_total, 0) / known.length : 1500;
-  const left = Q.villages.reduce((s, v) => s + (v.status === 'done' ? 0 : v.surveys_total ? (v.remaining ?? v.surveys_total - (v.surveys_done || 0)) : avg), 0);
+  const left = Q.villages.reduce((s, v) => s + (v.status === 'offloaded' || v.status === 'done' ? 0 : v.surveys_total ? (v.remaining ?? v.surveys_total - (v.surveys_done || 0)) : avg), 0);
   const rate = r6 || r1;
   console.log('');
-  console.log(`villages ${Q.villages.length}: done ${c.done || 0}, running ${c.running || 0}, pending ${c.pending || 0}, failed ${c.failed || 0}`);
+  console.log(`villages ${Q.villages.length}: offloaded ${c.offloaded || 0}, done-not-offloaded ${doneNotOff}, running ${c.running || 0}, pending ${c.pending || 0}, failed ${c.failed || 0}`);
   console.log(`surveys/hour: last 1 h ${r1}, last 6 h ${r6.toFixed(0)}   surveys left ≈ ${Math.round(left).toLocaleString('en-IN')}   ETA ${rate ? `${(left / rate / 24).toFixed(1)} days at ${Math.round(rate)}/h` : 'n/a (no rate yet)'}`);
   console.log('');
   console.log('orchestrator.log (last 5):');
@@ -314,9 +325,9 @@ function onExit(name, code, sig) {
   } else if (code === 0) {
     const madeProgress = (v.surveys_done || 0) > prevDone;
     if (v.remaining === 0) {
-      v.status = 'done'; v.finished_at = ts();
+      v.status = 'done'; v.finished_at = ts(); v.offload ||= 'pending';
     } else if (!madeProgress && v.remaining <= 10 && (v.no_progress_runs = (v.no_progress_runs || 0) + 1) >= 2) {
-      v.status = 'done'; v.finished_at = ts(); v.errors_left = v.remaining;
+      v.status = 'done'; v.finished_at = ts(); v.offload ||= 'pending'; v.errors_left = v.remaining;
       log(`  ${name} has only ${v.remaining} unresolvable survey(s) left after retries — marking done`);
     } else {
       if (madeProgress) v.no_progress_runs = 0;
@@ -384,7 +395,36 @@ export function pickNextIrcmsVillage(villages, { only = null, now = Date.now(), 
   return eligible[0];
 }
 
-let lastLaunch = 0, cooldownLogged = false, sitePauseLogged = false, networkOffline = false;
+let offloading = null;
+function maybeOffload() {
+  if (offloading || draining || NO_OFFLOAD) return;
+  const now = Date.now();
+  const v = Q.villages.find((x) => x.status === 'done' && (x.offload === 'pending' || x.offload === 'failed')
+    && (!ONLY || ONLY.has(x.name)) && (!x.offload_retry_after || Date.parse(x.offload_retry_after) <= now));
+  if (!v) return;
+  if (!existsSync(OFFLOAD)) {
+    if (!v.offload_missing_logged) { log(`offload: ${OFFLOAD} missing — ${v.name} stays done-not-offloaded`); v.offload_missing_logged = true; }
+    v.offload_retry_after = new Date(now + OFFLOAD_RETRY_MS).toISOString();
+    saveQueue();
+    return;
+  }
+  delete v.offload_missing_logged;
+  v.offload = 'running'; v.offload_attempts = (v.offload_attempts || 0) + 1;
+  const fd = openSync(join(D, 'offload.out'), 'a');
+  const c = spawn('nice', ['-n', '15', 'ionice', '-c3', OFFLOAD, v.name, v.district_en, v.taluka_en, v.en],
+    { cwd: ROOT, detached: true, stdio: ['ignore', fd, fd] });
+  offloading = { name: v.name, pid: c.pid };
+  log(`offload: START ${v.name} (${v.district_en}/${v.taluka_en}/${v.en}) pid ${c.pid}, attempt ${v.offload_attempts}`);
+  saveQueue();
+  c.on('exit', (code, sig) => {
+    offloading = null;
+    if (code === 0) { v.status = 'offloaded'; v.offload = 'done'; v.offloaded_at = ts(); delete v.offload_retry_after; log(`offload: DONE ${v.name}`); }
+    else { v.offload = 'failed'; v.offload_retry_after = new Date(Date.now() + OFFLOAD_RETRY_MS).toISOString(); log(`offload: FAILED ${v.name} code ${code} sig ${sig || '-'} — retry after ${v.offload_retry_after}`); }
+    saveQueue();
+  });
+}
+
+let lastLaunch = 0, diskLow = false, cooldownLogged = false, sitePauseLogged = false, networkOffline = false;
 async function tick() {
   if (draining) return;
   const now = Date.now();
@@ -407,10 +447,12 @@ async function tick() {
     sitePauseLogged = false;
     for (const v of Q.villages) {
       if (v.status === 'pending' && (v.last_exit === 4 || (v.last_exit === 1 && !v.attempts))) delete v.retry_after;
+      if (v.offload === 'failed') delete v.offload_retry_after;
     }
     saveQueue();
     log('network back online — resuming launches immediately');
   }
+  maybeOffload();
   if (existsSync(HALT)) return;
   const cd = Q.cooldown_until && Date.parse(Q.cooldown_until) > now;
   if (cd) { if (!cooldownLogged) { log(`cooldown until ${Q.cooldown_until} — no new villages`); cooldownLogged = true; } return; }
@@ -418,6 +460,9 @@ async function tick() {
   const sp = Q.site_pause_until && Date.parse(Q.site_pause_until) > now;
   if (sp) { if (!sitePauseLogged) { log(`site pause until ${Q.site_pause_until} — no new villages`); sitePauseLogged = true; } return; }
   if (sitePauseLogged) { log('site pause over — resuming'); sitePauseLogged = false; }
+  const free = freeBytes();
+  if (free < MIN_FREE) { if (!diskLow) log(`disk free ${gb(free)} < 12 GB — no new villages`); diskLow = true; return; }
+  if (diskLow) { log(`disk free ${gb(free)} — recovered`); diskLow = false; }
   if (now - lastLaunch < STAGGER_MS) return;
   const busy = new Set(Q.villages.filter((v) => v.status === 'running').map((v) => v.worker));
   if (busy.size >= Q.target_workers) return;
@@ -487,14 +532,14 @@ async function main() {
 
   Q = loadQueue();
   delete Q.network_offline;
-  for (const v of Q.villages) { if (v.status === 'running') { v.status = 'pending'; delete v.pid; } delete v.external; }
+  for (const v of Q.villages) { if (v.status === 'running') { v.status = 'pending'; delete v.pid; } delete v.external; if (v.offload === 'running') v.offload = 'failed'; }
   Q.target_workers = +arg('workers', 0) || Q.target_workers || 4;
   saveQueue();
   log(`district-ircms started (pid ${process.pid}) — worker target ${Q.target_workers}; ${Q.villages.filter((v) => v.status === 'pending').length} pending`);
 
   process.on('SIGTERM', drain); process.on('SIGINT', drain); process.on('SIGHUP', () => {});
   while (true) {
-    if (draining) { if (!ourRunners().length) break; await sleep(2000); continue; }
+    if (draining) { if (!ourRunners().length && !offloading) break; await sleep(2000); continue; }
     try { await tick(); } catch (e) { log(`tick error: ${e.stack || e.message}`); }
     await sleep(TICK_MS);
   }

@@ -14,7 +14,7 @@ This document explains **what is running, why each design choice exists, measure
 | Portal | Orchestrator | Session Runner | Captcha Solver | Browser / Display | Output & Offload |
 |---|---|---|---|---|---|
 | **AnyRoR** | `packages/captcha/runners/district-run.mjs` | `village-loop.sh --once` -> `run-village-anyror.mjs` | Daemon `pipeline/infer.py --unix-sock` at `output/_district/solver.sock` | Shared `Xvfb :90` + shared Chrome CDP `127.0.0.1:9221+` (`--workers-per-chrome=4`, 1 isolated `BrowserContext` per worker) | `output/<Name>_<TOK>/`, auto-archived via `drive-offload.sh` to `gdrive5tb:landdesk-scrape/anyror/` (JSON kept locally) |
-| **iRCMS** | `packages/captcha/runners/district-ircms.mjs` | `run-village-ircms.mjs` + `core/scrape.mjs` | In-browser SVG/OCR in `solvers/ircms.mjs` | Shared `Xvfb :95` + **1 Chrome per worker** via CDP `127.0.0.1:9231+` (`--workers-per-chrome=1`) | `oldoutput/corpus/<District>/<Taluka>/<Village>/<Token>/` |
+| **iRCMS** | `packages/captcha/runners/district-ircms.mjs` | `run-village-ircms.mjs` + `core/scrape.mjs` | In-browser SVG/OCR in `solvers/ircms.mjs` | Shared `Xvfb :95` + **1 Chrome per worker** via CDP `127.0.0.1:9231+` (`--workers-per-chrome=1`) | `oldoutput/corpus/<District>/<Taluka>/<Village>/<Token>/`, auto-archived via `drive-offload-ircms.sh` to `gdrive5tb:landdesk-scrape/ircms/` (JSON/CSV kept locally, PDFs deleted after verify) |
 
 ---
 

@@ -6,7 +6,7 @@ import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isBlockedHtml, extractAlertFromHtml, classifyFetchError } from '../runners/run-village-anyror.mjs';
+import { isBlockedHtml, describeBlockedHtml, extractAlertFromHtml, classifyFetchError } from '../runners/run-village-anyror.mjs';
 import { classifyNetError, isHardDrop, hasInternet } from '../runners/net-check.mjs';
 import { pickNextVillage, proxyForGroup, pickNextSlot } from '../runners/district-run.mjs';
 
@@ -17,6 +17,7 @@ const PNG_1X1_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mN
 
 test('isBlockedHtml and extractAlertFromHtml handle normal, WAF, and alert HTML', () => {
   assert.equal(isBlockedHtml('<title>Web Page Blocked</title><body>FortiWeb Attack</body>'), true);
+  assert.match(describeBlockedHtml('<title>Web Page Blocked</title><body>FortiWeb Attack</body>'), /title="Web Page Blocked" snippet="FortiWeb Attack"/);
   assert.equal(isBlockedHtml('<title>Access Denied</title><body>blocked by policy</body>'), true);
   assert.equal(isBlockedHtml('<title>-: Any RoR @ Anywhere :-</title><body><div>Survey</div></body>'), false);
 
@@ -75,6 +76,8 @@ test('pickNextVillage prioritizes started villages, respects retry_after and max
   assert.equal(pickNextVillage(villages, { now, maxPartial: 2 }), null);
   // With higher cap, Untouched1 starts
   assert.equal(pickNextVillage(villages, { now, maxPartial: 3 })?.name, 'Untouched1');
+  // skip excludes named villages even if started
+  assert.equal(pickNextVillage(villages, { now, skip: new Set(['StartedHigh', 'Untouched1']), maxPartial: 5 }), null);
 });
 
 test('proxyForGroup and pickNextSlot handle multi-IP groups and per-group cooldowns', () => {
