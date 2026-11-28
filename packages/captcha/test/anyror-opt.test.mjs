@@ -1,0 +1,74 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, existsSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isBlockedHtml, extractAlertFromHtml } from '../runners/run-village-anyror.mjs';
+import { pickNextVillage } from '../runners/district-run.mjs';
+
+const PKG_DIR = fileURLToPath(new URL('..', import.meta.url));
+const PY = join(PKG_DIR, '.venv/bin/python');
+const INFER = join(PKG_DIR, 'pipeline/infer.py');
+const PNG_1X1_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+test('isBlockedHtml and extractAlertFromHtml handle normal, WAF, and alert HTML', () => {
+  assert.equal(isBlockedHtml('<title>Web Page Blocked</title><body>FortiWeb Attack</body>'), true);
+  assert.equal(isBlockedHtml('<title>Access Denied</title><body>blocked by policy</body>'), true);
+  assert.equal(isBlockedHtml('<title>-: Any RoR @ Anywhere :-</title><body><div>Survey</div></body>'), false);
+
+  const html = "<script>Sys.Application.add_init(function(){ alert('નોંધ મળેલ નથી\\nTry again'); });</script>";
+  assert.equal(extractAlertFromHtml(html), 'નોંધ મળેલ નથી\nTry again');
+  assert.equal(extractAlertFromHtml('<html><script>console.log(1)</script></html>'), '');
+});
+
+test('pickNextVillage prioritizes started villages, respects retry_after and maxPartial', () => {
+  const now = Date.parse('2026-11-28T03:00:00Z');
+  const villages = [
+    { name: 'Untouched1', status: 'pending', surveys_done: 0, surveys_total: 100 },
+    { name: 'StartedLow', status: 'pending', surveys_done: 20, surveys_total: 200 },
+    { name: 'StartedHigh', status: 'pending', surveys_done: 150, surveys_total: 200 },
+  ];
+  assert.equal(pickNextVillage(villages, { now, maxPartial: 5 })?.name, 'StartedHigh');
+
+  villages[2].retry_after = new Date(now + 600e3).toISOString();
+  assert.equal(pickNextVillage(villages, { now, maxPartial: 5 })?.name, 'StartedLow');
+
+  villages[1].status = 'running';
+  // 2 partial villages (StartedLow running + StartedHigh resting) >= maxPartial 2 -> holds off starting Untouched1
+  assert.equal(pickNextVillage(villages, { now, maxPartial: 2 }), null);
+  // With higher cap, Untouched1 starts
+  assert.equal(pickNextVillage(villages, { now, maxPartial: 3 })?.name, 'Untouched1');
+});
+
+test('infer.py --unix-sock solves base64 PNG and unlinks socket on SIGTERM', async (t) => {
+  if (!existsSync(PY)) return t.skip('captcha .venv not present');
+  const dir = mkdtempSync(join(tmpdir(), 'sock-'));
+  const sock = join(dir, 'solver.sock');
+  const proc = spawn(PY, [INFER, '--unix-sock', sock, '--threads', '1'], {
+    env: { ...process.env, OMP_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1', MKL_NUM_THREADS: '1' },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  try {
+    for (let i = 0; i < 60 && !existsSync(sock); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(existsSync(sock), true, 'socket should exist');
+    const resp = await new Promise((resolve, reject) => {
+      const c = createConnection(sock);
+      let buf = '';
+      c.on('connect', () => c.write(`b64:${PNG_1X1_B64}\n`));
+      c.on('data', (d) => {
+        buf += d.toString('utf8');
+        if (buf.includes('\n')) { c.end(); resolve(buf.trim()); }
+      });
+      c.on('error', reject);
+    });
+    assert.match(resp, /^\d{6}\t\d+\.\d{4}$/);
+  } finally {
+    proc.kill('SIGTERM');
+    await new Promise((r) => proc.once('exit', r));
+    assert.equal(existsSync(sock), false, 'socket should be cleaned up on SIGTERM');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
