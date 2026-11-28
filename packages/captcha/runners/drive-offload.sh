@@ -36,7 +36,7 @@
 set -uo pipefail
 export LC_ALL=C.UTF-8
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+ROOT="${IRMSC_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 OUT="$ROOT/output"
 OFF="$OUT/_offload"
 REMOTE_BASE="gdrive5tb:landdesk-scrape/anyror"
@@ -163,8 +163,10 @@ for f in "$STATE" "$OUT/_village-state/ircms-$NAME.json" "$OUT/_village-state/ir
 done
 mapfile -d '' -t REL < <(printf '%s\0' "${REL[@]}" | sort -z -u)
 NF="${#REL[@]}"
-RAW=0
-for r in "${REL[@]}"; do RAW=$((RAW + $(stat -c %s -- "$ROOT/$r"))); done
+RAW=$(printf '%s\0' "${REL[@]}" | python3 -I -c 'import os,sys
+root=sys.argv[1]
+tot=sum(os.stat(os.path.join(root,p.decode("utf-8","surrogateescape"))).st_size for p in sys.stdin.buffer.read().split(b"\0") if p)
+print(tot)' "$ROOT") || die 1 "cannot stat files"
 log "files=$NF raw_bytes=$RAW"
 
 if [ "$DRY" = 1 ]; then
@@ -178,14 +180,20 @@ FREE=$(( $(df -B1 --output=avail -- "$OFF" | tail -1) ))
 
 # ---- manifest + archive ------------------------------------------------------------------------
 CLEAN_ARCH=1
-: >"$MAN.part" || die 1 "cannot write manifest"
-for r in "${REL[@]}"; do
-  sz=$(stat -c %s -- "$ROOT/$r") || die 1 "stat failed: $r"
-  h=$("${NICE[@]}" sha256sum -- "$ROOT/$r" | cut -c1-64) || die 1 "sha256 failed: $r"
-  printf '%s\t%s\t%s\n' "$r" "$sz" "$h" >>"$MAN.part"
-done
-mv -f -- "$MAN.part" "$MAN"
 printf '%s\0' "${REL[@]}" >"$LIST"
+"${NICE[@]}" python3 -I -c 'import hashlib,os,sys
+root,lst,out=sys.argv[1],sys.argv[2],sys.argv[3]
+with open(out,"w",encoding="utf-8",errors="surrogateescape") as w:
+    for raw in open(lst,"rb").read().split(b"\0"):
+        if not raw: continue
+        rel=raw.decode("utf-8","surrogateescape")
+        fp=os.path.join(root,rel)
+        sz=os.stat(fp).st_size
+        h=hashlib.sha256()
+        with open(fp,"rb") as f:
+            for chunk in iter(lambda: f.read(1048576),b""): h.update(chunk)
+        w.write(f"{rel}\t{sz}\t{h.hexdigest()}\n")' "$ROOT" "$LIST" "$MAN.part" || die 1 "manifest build failed"
+mv -f -- "$MAN.part" "$MAN"
 
 log "building $ARCH"
 t0=$(date +%s)
@@ -247,14 +255,25 @@ log "verified: $REMOTE_DIR/$TARGET size=$RSIZE md5=$RMD5 (manifest ok)"
 DEL=0; DELB=0
 if [ "$KEEP" = 0 ]; then
   # Re-check every pdf/html against the manifest before deleting it; any mismatch aborts before rm.
-  TODEL=()
-  while IFS=$'\t' read -r r sz h; do
-    case "$r" in output/"$NAME"_*/*.pdf|output/"$NAME"_*/*.html) ;; *) continue ;; esac
-    now=$(sha256sum -- "$ROOT/$r" | cut -c1-64)
-    [ "$now" = "$h" ] || die 4 "$r changed since archiving; nothing deleted"
-    TODEL+=("$ROOT/$r"); DELB=$((DELB+sz))
-  done <"$MAN"
-  for f in "${TODEL[@]}"; do rm -f -- "$f" && DEL=$((DEL+1)); done
+  read -r DEL DELB < <(python3 -I -c 'import hashlib,os,sys
+root,name,man=sys.argv[1],sys.argv[2],sys.argv[3]
+pref=f"output/{name}_"
+todel=[]; tot=0
+for line in open(man,encoding="utf-8",errors="surrogateescape"):
+    line=line.rstrip("\n")
+    if not line: continue
+    r,sz,h=line.split("\t",2)
+    if not (r.startswith(pref) and r.count("/")==2 and (r.endswith(".pdf") or r.endswith(".html"))): continue
+    fp=os.path.join(root,r)
+    cur=hashlib.sha256()
+    with open(fp,"rb") as f:
+        for chunk in iter(lambda: f.read(1048576),b""): cur.update(chunk)
+    if cur.hexdigest()!=h:
+        sys.stderr.write(f"{r} changed since archiving; nothing deleted\n")
+        sys.exit(4)
+    todel.append(fp); tot+=int(sz)
+for fp in todel: os.unlink(fp)
+print(len(todel), tot)' "$ROOT" "$NAME" "$MAN") || die 4 "pre-delete verification failed; nothing deleted"
   log "deleted $DEL local pdf/html files ($DELB bytes); json kept"
 else
   log "--keep-local: local pdf/html kept"
