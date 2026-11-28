@@ -54,7 +54,7 @@ import { REPO } from '../../core/repo-root.mjs';
 
 const ROOT = REPO;
 const OUT = join(ROOT, 'output');
-const URL = process.env.ANYROR_URL || 'https://anyror.gujarat.gov.in/LandRecordRural.aspx/1000';   // env: a local mimic, for tests only
+const ANYROR_URL = process.env.ANYROR_URL || 'https://anyror.gujarat.gov.in/LandRecordRural.aspx/1000';   // env: a local mimic, for tests only
 const LAND = '8';                                        // Integrated Survey Details
 const MAX_CAPTCHA_TRIES = 3;                             // run-anyror-auto.mjs's limit, per survey
 const MAX_SURVEY_SESSIONS = 3;                           // a survey that failed 3 sessions is left for a human
@@ -67,6 +67,11 @@ const DIST = arg('district', '15'), TAL = arg('taluka', '03'), VIL = arg('villag
 const NAME = arg('name', 'Bhalej');
 const MAX = Math.max(0, +arg('max', 300) || 0);
 const FROM = Math.max(0, +arg('from', 0) || 0);
+const MODE = (() => {
+  const m = arg('mode', process.env.ANYROR_MODE || 'fetch');
+  if (m !== 'fetch' && m !== 'nav') throw new Error(`invalid --mode=${m} (expected fetch or nav)`);
+  return m;
+})();
 const [JITTER_MIN, JITTER_MAX] = (() => {
   const m = String(arg('jitter', process.env.ANYROR_JITTER || '2000-4000')).match(/^(\d+)-(\d+)$/);
   return m ? [+m[1], Math.max(+m[1], +m[2])] : [2000, 4000];
@@ -247,8 +252,10 @@ async function browser() {
   return page;
 }
 async function shutdown(code) {
+  try { await pdfQueue?.drain(); } catch { /* logged per job */ }
   try { py?.stdin.end(); } catch { /* gone */ }
   try { solverSock?.end(); } catch { /* gone */ }
+  if (pdfCtx && pdfCtx !== ctx) await pdfCtx.close().catch(() => {});
   if (ctx) await ctx.close().catch(() => {});
   process.exit(code);
 }
@@ -260,6 +267,23 @@ const settle = () => page.waitForTimeout(300 + Math.floor(Math.random() * 300));
 const isBlocked = () => page.evaluate(
   () => /blocked|fortiweb|attack|denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 400)),
 ).catch(() => false);
+const isBlockedHtml = (html) => {
+  const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
+  const body = (html.match(/<body[^>]*>([\s\S]*)/i) || [, html])[1].replace(/<[^>]+>/g, ' ').slice(0, 600);
+  return /blocked|fortiweb|attack|denied/i.test(`${title} ${body}`);
+};
+const extractAlertFromHtml = (html) => {
+  const scripts = html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi);
+  for (const sm of scripts) {
+    const m = sm[1].match(/\balert\s*\(\s*(['"])((?:\\.|(?!\1)[\s\S])*?)\1\s*\)/);
+    if (!m) continue;
+    return m[2]
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t')
+      .replace(/\\(['"\\])/g, '$1');
+  }
+  return '';
+};
 const blockedError = () => Object.assign(new Error('WAF block page'), { blocked: true });
 
 /**
@@ -292,7 +316,7 @@ const valueIs = ([sel, v, next]) => document.querySelector(sel)?.value === v && 
 /** record type → district → taluka → village, from a fresh GET. Returns the Gujarati names of the selected places. */
 async function cascadeToVillage() {
   await browser();
-  const go = () => page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  const go = () => page.goto(ANYROR_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await go().catch(async (e) => {
     // A navigation still landing (e.g. an error page after a failed Back) interrupts goto: let it land, go again.
     if (!/interrupted by another navigation/i.test(e.message)) throw e;
@@ -321,6 +345,108 @@ const readSurveyOptions = () => retryEval(() => page.$$eval('#ContentPlaceHolder
 const formStats = { reuse: 0, back: 0, reload: 0, refresh: 0, cascade: 0 };
 const usedCaptchas = new Set();          // every captcha image we have already submitted an answer for
 let needFresh = true;                    // set after any error: the next survey starts from a fresh cascade
+let formState = null;                    // cached form state (fields, action, options, captchaB64) for fetch mode
+
+function parseFormInBrowser(html, baseUrl, prevToolkitHidden) {
+  const doc = html ? new DOMParser().parseFromString(html, 'text/html') : document;
+  const form = doc.getElementById('form1') || doc.forms[0];
+  if (!form) return { ok: false };
+  const action = new URL(form.getAttribute('action') || baseUrl, baseUrl).href;
+  const fields = {};
+  for (const el of form.querySelectorAll('input, select, textarea')) {
+    if (!el.name || el.disabled) continue;
+    if (el.tagName === 'INPUT') {
+      const tp = (el.type || 'text').toLowerCase();
+      if (tp === 'submit' || tp === 'button' || tp === 'image' || tp === 'reset' || tp === 'file') continue;
+      if ((tp === 'checkbox' || tp === 'radio') && !el.checked) continue;
+    }
+    fields[el.name] = el.value ?? '';
+  }
+  const tkKey = 'ContentPlaceHolder1_ToolkitScriptManager1_HiddenField';
+  if (prevToolkitHidden && tkKey in fields && !fields[tkKey]) fields[tkKey] = prevToolkitHidden;
+  const goBtn = doc.getElementById('ContentPlaceHolder1_btnGo');
+  const capIn = doc.querySelector('#ContentPlaceHolder1_txt_captcha_1, #ContentPlaceHolder1_txtCaptcha_1, input[id*="captcha" i][type="text"]');
+  const capImg = doc.querySelector('#ContentPlaceHolder1_i_captcha_1') || doc.querySelector('img[src*="captcha" i]');
+  const capM = (capImg?.getAttribute('src') || capImg?.src || '').match(/^data:image\/\w+;base64,(.+)$/);
+  const val = (id) => doc.getElementById(id)?.value || '';
+  const options = Array.from(doc.querySelectorAll('#ContentPlaceHolder1_ddlSurveyNo option'))
+    .map((o) => ({ value: o.value, raw: o.textContent }))
+    .filter((o) => o.value && o.value !== '-1' && o.value !== '0' && !/પસંદ|select/i.test(o.raw));
+  return {
+    ok: !!goBtn && options.length > 0,
+    action,
+    fields,
+    goName: goBtn?.name || 'ctl00$ContentPlaceHolder1$btnGo',
+    goValue: goBtn?.value || 'Get Record Detail',
+    captchaField: capIn?.name || 'ctl00$ContentPlaceHolder1$txt_captcha_1',
+    captchaB64: capM ? capM[1] : '',
+    places: {
+      type: val('ContentPlaceHolder1_drpLandRecord'),
+      district: val('ContentPlaceHolder1_ddlDistrict'),
+      taluka: val('ContentPlaceHolder1_ddlTaluka'),
+      village: val('ContentPlaceHolder1_ddlVillage'),
+    },
+    options,
+  };
+}
+
+const formStateValid = (fs) => Boolean(fs?.ok
+  && fs.places?.type === LAND && fs.places?.district === DIST && fs.places?.taluka === TAL && fs.places?.village === VIL
+  && fs.options?.length > 0 && fs.captchaB64);
+
+async function syncFormStateFromDom() {
+  const baseUrl = page.url();
+  const prevTk = formState?.fields?.ContentPlaceHolder1_ToolkitScriptManager1_HiddenField || '';
+  formState = await retryEval(() => page.evaluate(
+    ({ src, b, tk }) => (0, eval)('(' + src + ')')(null, b, tk),
+    { src: parseFormInBrowser.toString(), b: baseUrl, tk: prevTk },
+  ));
+  return formState;
+}
+
+async function syncFormStateFromHtml(html, baseUrl) {
+  const prevTk = formState?.fields?.ContentPlaceHolder1_ToolkitScriptManager1_HiddenField || '';
+  formState = await page.evaluate(
+    ({ src, h, b, tk }) => (0, eval)('(' + src + ')')(h, b, tk),
+    { src: parseFormInBrowser.toString(), h: html, b: baseUrl, tk: prevTk },
+  );
+  return formState;
+}
+
+async function browserFetchPost(actionUrl, paramsObj, timeoutMs) {
+  const res = await page.evaluate(async ({ url, entries, ms }) => {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), ms);
+    try {
+      const body = new URLSearchParams(entries).toString();
+      const r = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        redirect: 'follow',
+        signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+      return { ok: true, status: r.status, url: r.url, html: await r.text() };
+    } catch (e) {
+      return { ok: false, error: e.name === 'AbortError' ? `fetch timeout after ${ms / 1000} s` : e.message };
+    } finally {
+      clearTimeout(tid);
+    }
+  }, { url: actionUrl, entries: Object.entries(paramsObj), ms: timeoutMs });
+  if (!res.ok) throw new Error(res.error);
+  if (isBlockedHtml(res.html)) throw blockedError();
+  return res;
+}
+
+async function fetchRefreshCaptcha() {
+  if (!formStateValid(formState)) return false;
+  const params = { ...formState.fields, __EVENTTARGET: 'ctl00$ContentPlaceHolder1$lb_refresh_1', __EVENTARGUMENT: '' };
+  params[formState.captchaField] = '';
+  const r = await browserFetchPost(formState.action, params, 45000);
+  await syncFormStateFromHtml(r.html, r.url || formState.action);
+  return formStateValid(formState) && !usedCaptchas.has(formState.captchaB64);
+}
 
 const captchaB64 = () => page.evaluate(() => {
   const img = document.querySelector('#ContentPlaceHolder1_i_captcha_1') || document.querySelector('img[src*="captcha" i]');
@@ -352,6 +478,17 @@ async function formReady() {
  */
 async function ensureForm() {
   await browser();
+  if (MODE === 'fetch') {
+    if (needFresh) { await cascadeToVillage(); await syncFormStateFromDom(); needFresh = false; return 'cascade'; }
+    if (formStateValid(formState)) {
+      if (!usedCaptchas.has(formState.captchaB64)) { formStats.reuse++; return 'reuse'; }
+      if (await fetchRefreshCaptcha()) { formStats.refresh++; return 'refresh'; }
+    }
+    await cascadeToVillage();
+    await syncFormStateFromDom();
+    needFresh = false;
+    return 'cascade';
+  }
   if (needFresh) { await cascadeToVillage(); needFresh = false; return 'cascade'; }
   let r = await formReady();
   if (r === true && docFromGo) r = 'stale';
@@ -401,7 +538,7 @@ async function loadCatalog() {
     return { value: o.value, raw: o.raw, token, ...(dupOf !== undefined ? { duplicate_of: dupOf } : {}) };
   });
   const cat = { place_id: PID, district: DIST, taluka: TAL, village: VIL, name: NAME, names,
-    source: `${URL} record type ${LAND}, #ContentPlaceHolder1_ddlSurveyNo`, read_at: ts(), count: options.length, options };
+    source: `${ANYROR_URL} record type ${LAND}, #ContentPlaceHolder1_ddlSurveyNo`, read_at: ts(), count: options.length, options };
   writeJsonAtomic(CATALOG, cat);
   const dups = options.filter((o) => o.duplicate_of !== undefined);
   log(`  ${options.length} options cached → ${CATALOG}${dups.length ? `  (${dups.length} share a token with an earlier option — fetched once)` : ''}`);
@@ -446,16 +583,18 @@ const findOption = (opts, s) => opts.find((x) => x.value === s.value && x.raw ==
 async function selectSurvey(s, how) {
   // By value first, but only if that value still carries the same text; then by exact text; then
   // by token. The site's values have been stable, but a text check costs nothing.
-  let o = findOption(await readSurveyOptions(), s);
+  const opts = MODE === 'fetch' && formStateValid(formState) ? formState.options : await readSurveyOptions();
+  let o = findOption(opts, s);
   if (!o && how !== 'cascade') {
     // The carried-over dropdown may be out of date: confirm against a fresh cascade before calling it gone.
     log('    not in the carried-over dropdown — fresh cascade to confirm');
     await cascadeToVillage();
+    if (MODE === 'fetch') await syncFormStateFromDom();
     how = 'cascade';
-    o = findOption(await readSurveyOptions(), s);
+    o = findOption(MODE === 'fetch' ? formState.options : await readSurveyOptions(), s);
   }
   if (!o) throw Object.assign(new Error('survey no longer in the dropdown'), { permanent: true });
-  await page.selectOption(SEL.survey, o.value);
+  if (MODE !== 'fetch') await page.selectOption(SEL.survey, o.value);
   return { how, value: o.value };
 }
 
@@ -522,8 +661,53 @@ async function submitOutcome(navCount) {
   }
 }
 
+async function solveAndSubmitFetch(value) {
+  const solve = startSolver();
+  const tries = [];
+  for (let t = 1; t <= MAX_CAPTCHA_TRIES; t++) {
+    if (!formStateValid(formState)) {
+      if (!(await fetchRefreshCaptcha())) throw new Error('form state invalid before submit');
+    }
+    const b64 = formState.captchaB64;
+    if (!b64) throw new Error('no captcha image on page');
+    const { text, conf } = await solve(b64);
+    tries.push(`${text}@${conf.toFixed(2)}`);
+    log(`    captcha try ${t}: ${text} (conf ${conf.toFixed(3)})`);
+    if (DRY) return { ok: false, dry: true, tries };
+
+    usedCaptchas.add(b64);
+    if (usedCaptchas.size > 20) usedCaptchas.delete(usedCaptchas.values().next().value);
+
+    const params = { ...formState.fields };
+    params.__EVENTTARGET = '';
+    params.__EVENTARGUMENT = '';
+    const surveyField = Object.keys(params).find((k) => k.endsWith('$ddlSurveyNo')) || 'ctl00$ContentPlaceHolder1$ddlSurveyNo';
+    params[surveyField] = value;
+    params[formState.captchaField] = text;
+    params[formState.goName] = formState.goValue;
+
+    const r = await browserFetchPost(formState.action, params, DETAIL_TIMEOUT);
+    if (DETAIL_RE.test(r.url) && r.html.includes('ContentPlaceHolder1_lblSurveyNo')) {
+      log('    → accepted');
+      return { ok: true, tries, html: r.html };
+    }
+    const dlg = extractAlertFromHtml(r.html);
+    log(`    → rejected${dlg ? ` ("${dlg.split('\n')[0].slice(0, 70)}")` : ' (no alert)'}`);
+    if (dlg && ANSWER_DIALOG.test(dlg)) return { ok: false, answered: dlg.replace(/\s+/g, ' ').trim().slice(0, 200), tries };
+    await syncFormStateFromHtml(r.html, r.url || formState.action);
+    if (!formStateValid(formState) || usedCaptchas.has(formState.captchaB64)) {
+      await jitter(1200);
+      if (!(await fetchRefreshCaptcha())) throw new Error('captcha refresh failed after rejection');
+    } else {
+      await jitter(1200);
+    }
+  }
+  return { ok: false, tries };
+}
+
 /** Up to MAX_CAPTCHA_TRIES solves, one per page state. `value` is the survey option to submit. */
 async function solveAndSubmit(value) {
+  if (MODE === 'fetch') return solveAndSubmitFetch(value);
   const solve = startSolver();
   const tries = [];
   for (let t = 1; t <= MAX_CAPTCHA_TRIES; t++) {
@@ -593,16 +777,8 @@ function readOwners() {
   return { khatas, owners: khatas.flatMap((k) => k.owners.map((o) => ({ ...o, khata_no: k.khata_no }))) };
 }
 
-/** On the detail page: pristine-DOM fields first, then HTML, JSON, and the clean PDF. */
-async function capture(s, place) {
-  const tok = dirToken(s.token);
-  const dir = join(OUT, tok);
-  mkdirSync(dir, { recursive: true });
-  // Wait for DOM + detail label + fonts (skip decorative header images hidden by applyCleanFormat).
-  await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-  await page.waitForSelector('#ContentPlaceHolder1_lblSurveyNo', { state: 'attached', timeout: 15000 }).catch(() => {});
-  await page.evaluate(() => Promise.race([document.fonts?.ready, new Promise((r) => setTimeout(r, 2000))])).catch(() => {});
-  const { rows, meta, holders } = await page.evaluate((readOwnersFnSrc) => {
+async function extractDetailData(targetPage) {
+  return targetPage.evaluate((readOwnersFnSrc) => {
     const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
     const grab = (re) => (document.body.innerText.match(re) || [, ''])[1]?.trim() || '';
     const grid = (id) => {
@@ -634,16 +810,107 @@ async function capture(s, place) {
     const holders = (0, eval)('(' + readOwnersFnSrc + ')')();
     return { rows, meta, holders };
   }, readOwners.toString());
-  writeFileSync(join(dir, `anyror_${tok}.html`), await page.content());
+}
+
+async function renderDetailArtifacts(targetPage, s, place, htmlContent) {
+  const tok = dirToken(s.token);
+  const dir = join(OUT, tok);
+  mkdirSync(dir, { recursive: true });
+  await targetPage.waitForSelector('#ContentPlaceHolder1_lblSurveyNo', { state: 'attached', timeout: 15000 }).catch(() => {});
+  await targetPage.evaluate(() => Promise.race([document.fonts?.ready, new Promise((r) => setTimeout(r, 2000))])).catch(() => {});
+  const { rows, meta, holders } = await extractDetailData(targetPage);
+  writeFileSync(join(dir, `anyror_${tok}.html`), htmlContent);
   writeFileSync(join(dir, `anyror_${tok}.json`), JSON.stringify({
     survey: s.raw, survey_token: s.token, token: tok, option_value: s.value, place_id: PID, ...place,
     ...meta, khata_no: holders.khatas.map((k) => k.khata_no).filter(Boolean).join(', '),
     owners: holders.owners, khatas: holders.khatas, entry_index: rows, fetched_at: ts(),
   }, null, 1));
   const pdfPath = join(dir, `AnyRoR_${tok}_Integrated.pdf`);
-  await applyCleanFormat(page, meta.survey_label || s.raw.replace(/~~/g, '').trim(), place);
-  await page.pdf({ path: pdfPath, ...PDF_OPTS });
+  await applyCleanFormat(targetPage, meta.survey_label || s.raw.replace(/~~/g, '').trim(), place);
+  await targetPage.pdf({ path: pdfPath, ...PDF_OPTS });
   return { dir, entries: rows.length, deeds: meta.deeds.length, owners: holders.owners.length, area: meta.total_area };
+}
+
+/** On the detail page: pristine-DOM fields first, then HTML, JSON, and the clean PDF. */
+async function capture(s, place) {
+  // Wait for DOM + detail label + fonts (skip decorative header images hidden by applyCleanFormat).
+  await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+  return renderDetailArtifacts(page, s, place, await page.content());
+}
+
+function loadCssAssetMap() {
+  const base = join(ROOT, 'assets/anyror-css');
+  const map = new Map();
+  if (!existsSync(base)) return map;
+  const walk = (dir, prefix) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) walk(full, rel);
+      else {
+        const ct = /\.css$/i.test(ent.name) ? 'text/css'
+          : /\.woff2$/i.test(ent.name) ? 'font/woff2'
+          : /\.woff$/i.test(ent.name) ? 'font/woff'
+          : /\.ttf$/i.test(ent.name) ? 'font/ttf'
+          : /\.svg$/i.test(ent.name) ? 'image/svg+xml'
+          : 'application/octet-stream';
+        map.set('/' + rel, { contentType: ct, body: readFileSync(full) });
+      }
+    }
+  };
+  walk(base, '');
+  return map;
+}
+
+let pdfCtx = null, pdfQueue = null;
+function createPdfQueue(st) {
+  const assets = loadCssAssetMap();
+  let pdfPage = null, currentHtml = '', chain = Promise.resolve();
+  async function ensurePdfPage() {
+    if (pdfPage) return pdfPage;
+    await browser();
+    pdfCtx = ctx;
+    pdfPage = await ctx.newPage();
+    await pdfPage.route('**/*', (route) => {
+      const u = new URL(route.request().url());
+      if (u.hostname === 'anyror.local') {
+        if (u.pathname === '/Information_pages/detail.html') {
+          return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: currentHtml });
+        }
+        const hit = assets.get(u.pathname);
+        if (hit) return route.fulfill({ status: 200, contentType: hit.contentType, body: hit.body });
+      }
+      return route.fulfill({ status: 200, contentType: 'text/plain', body: '' });
+    });
+    return pdfPage;
+  }
+  return {
+    enqueue(job) {
+      const p = chain.then(async () => {
+        const pg = await ensurePdfPage();
+        currentHtml = /<base /i.test(job.html)
+          ? job.html
+          : job.html.replace(/<head([^>]*)>/i, '<head$1><base href="http://anyror.local/Information_pages/">');
+        const tCap = Date.now();
+        await pg.goto('http://anyror.local/Information_pages/detail.html', { waitUntil: 'domcontentloaded', timeout: 15000 });
+        const c = await renderDetailArtifacts(pg, job.s, job.place, job.html);
+        const capMs = Date.now() - tCap;
+        Object.assign(job.rec, { status: 'done', via: 'fetch', at: ts(), elapsed_s: +((Date.now() - job.t0) / 1000).toFixed(1) });
+        delete job.rec.why; delete job.rec.permanent;
+        surveyLog(job.s, 'done', job.fetchDoneMs - job.t0, `captcha ${job.tries.join(',')} entries=${c.entries} deeds=${c.deeds} owners=${c.owners} form=${job.how}`);
+        saveState(st);
+        log(`  saved → output/${dirToken(job.s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'}, cap=${(capMs / 1000).toFixed(1)}s)`);
+      }).catch((e) => {
+        log(`  PDF/JSON ERROR (${job.s.token}): ${e.message.split('\n')[0]}`);
+        Object.assign(job.rec, { status: 'failed', why: `local render: ${e.message.split('\n')[0].slice(0, 180)}`, at: ts(), sessions: (job.rec.sessions || 0) + 1 });
+        surveyLog(job.s, 'error', Date.now() - job.t0, `local render: ${e.message.split('\n')[0].slice(0, 180)}`);
+        saveState(st);
+      });
+      chain = p;
+      return p;
+    },
+    drain() { return chain; },
+  };
 }
 
 // ---------------------------------------------------------------------------- main
@@ -678,6 +945,7 @@ try {
   log(`this session: ${targets.length} survey(s)${FROM ? ` from position ${FROM}` : ''}${DRY ? '   [DRY RUN — cascade + solve, never submit]' : ''}`);
   if (!targets.length) { log('nothing pending.'); await shutdown(0); }
 
+  pdfQueue = MODE === 'fetch' ? createPdfQueue(st) : null;
   let consecutiveErrors = 0;
   for (let i = 0; i < targets.length; i++) {
     const s = targets[i];
@@ -696,7 +964,11 @@ try {
       const r = await solveAndSubmit(picked.value);
       const subMs = Date.now() - tSub;
       if (r.dry) { surveyLog(s, 'dry', Date.now() - t0, `solve ${r.tries.join(',')} form=${how}`); consecutiveErrors = 0; }
-      else if (r.ok) {
+      else if (r.ok && MODE === 'fetch') {
+        log(`    fetched in ${(subMs / 1000).toFixed(1)}s — queued local JSON/PDF`);
+        pdfQueue.enqueue({ s, rec, place, html: r.html, t0, fetchDoneMs: Date.now(), tries: r.tries, how });
+        consecutiveErrors = 0;
+      } else if (r.ok) {
         const tCap = Date.now();
         const c = await capture(s, place);
         const capMs = Date.now() - tCap;
@@ -741,6 +1013,7 @@ try {
       await page.waitForTimeout(JITTER_MIN + Math.floor(Math.random() * (JITTER_MAX - JITTER_MIN + 1)));
     }
   }
+  await pdfQueue?.drain();
   const end = summarize(st);
   log(`\nsession over: done ${end.done}, skipped ${end.skipped}, failed ${end.failed} (${end.failed_retryable} will be retried), remaining ${end.remaining}`);
   log(`form state: ${Object.entries(formStats).map(([k, v]) => `${k} ${v}`).join(', ')}, bogus_blocked=${blockedBogusReqs}`);
