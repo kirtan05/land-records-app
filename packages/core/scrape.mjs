@@ -177,8 +177,16 @@ export async function processCases(ctx, listPage, surveyKey, allCases, openFn, l
       let detail;
       try {
         detail = await openFn(c);
-        await detail.waitForLoadState('domcontentloaded').catch(() => {});
-        await listPage.waitForTimeout(2500); // on the list page: the detail tab may close itself
+        // Wait up to 2.5 s for either a case table or the self-closing non-revenue alert.
+        await Promise.race([
+          detail.waitForSelector('table', { state: 'attached', timeout: 2500 }),
+          detail.waitForEvent('close', { timeout: 2500 }),
+          new Promise((res) => {
+            const t = setInterval(() => { if (detail.isClosed() || detail.siteAlert?.()) { clearInterval(t); res(); } }, 80);
+            setTimeout(() => { clearInterval(t); res(); }, 2500);
+          }),
+        ]).catch(() => {});
+        if (!detail.isClosed() && !detail.siteAlert?.()) await detail.waitForTimeout(200).catch(() => {});
         const alertMsg = detail.siteAlert?.() || '';
         if (detail.isClosed()) {
           if (!alertMsg) throw new Error('detail tab closed itself with no message');

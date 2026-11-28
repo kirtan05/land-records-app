@@ -16,6 +16,7 @@
 // No --village: the original Bharoda behaviour (survey-catalog.json, shared output/_state.json).
 import { chromium } from 'playwright-core';
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { ensureOut, isDone, markSurvey, configureStore } from '../../core/store.mjs';
 import { extractCaseList, openDetailByKey, processCases } from '../../core/scrape.mjs';
 import { normalizeSurvey } from '../../core/normalize.mjs';
@@ -26,14 +27,21 @@ const PAGE_URL = 'https://ircms.gujarat.gov.in/ViewSurveyList';
 const arg = (n) => (process.argv.find((a) => a.startsWith(`--${n}=`)) || '').split('=').slice(1).join('=');
 const only = arg('only');
 const from = +(arg('from') || 0);
+const maxPending = Math.max(0, +(arg('max') || 0) || 0);
+const [jitMin, jitMax] = (() => {
+  const m = String(arg('jitter') || process.env.IRCMS_JITTER || '500-1000').match(/^(\d+)-(\d+)$/);
+  return m ? [+m[1], Math.max(+m[1], +m[2])] : [500, 1000];
+})();
+const CDP_URL = arg('cdp') || process.env.IRCMS_CDP_URL || '';
 const legacy = !arg('village');
 const want = { district: arg('district') || 'ANAND', taluka: arg('taluka') || 'Umreth', village: arg('village') || 'Bharoda' };
 const VILLAGE = want.village;
+const STATE_TAG = arg('state-name') || VILLAGE;
 
 if (!legacy) {
-  // Per-village log: tee everything console.log prints into output/village-ircms-<Village>.log.
+  // Per-village log: tee everything console.log prints into output/village-ircms-<STATE_TAG>.log.
   mkdirSync(REPO + '/output', { recursive: true });
-  const LOG = `${REPO}/output/village-ircms-${VILLAGE}.log`;
+  const LOG = `${REPO}/output/village-ircms-${STATE_TAG}.log`;
   const orig = console.log.bind(console);
   console.log = (...a) => { const line = a.join(' '); orig(line); appendFileSync(LOG, `${new Date().toISOString()} ${line}\n`); };
 }
@@ -41,18 +49,30 @@ if (!legacy) {
 if (legacy) ensureOut();
 
 // Headed — iRCMS serves a FortiWeb block page to headless Chrome.
-// --profile=<dir> (relative to the repo) gives a parallel run its own Chrome profile.
-const ctx = await chromium.launchPersistentContext(REPO + '/' + (arg('profile') || '.chrome-profile-ircms'), {
-  channel: 'chrome', headless: false, viewport: null,
-  args: ['--window-size=1300,900', '--window-position=60,30', '--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble'],
-});
+// --cdp=<url> shares a headed Chrome via an isolated BrowserContext; otherwise launches own Chrome.
+let cdpBrowser = null, ctx = null;
+if (CDP_URL) {
+  cdpBrowser = await chromium.connectOverCDP(CDP_URL);
+  ctx = await cdpBrowser.newContext({ viewport: { width: 1280, height: 800 } });
+} else {
+  ctx = await chromium.launchPersistentContext(resolve(REPO, arg('profile') || '.chrome-profile-ircms'), {
+    channel: 'chrome', headless: false, viewport: null,
+    args: ['--window-size=1300,900', '--window-position=60,30', '--no-first-run',
+      '--no-default-browser-check', '--disable-session-crashed-bubble',
+      ...(process.env.IRCMS_CHROME_ARGS || '').split(/\s+/).filter(Boolean)],
+  });
+}
 const page = ctx.pages()[0] || (await ctx.newPage());
 
-const jitter = (ms) => page.waitForTimeout(ms + Math.floor(Math.random() * ms * 0.6));
-const isBlocked = () => page.evaluate(() => /blocked|fortiweb|attack/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 500))).catch(() => false);
+async function closeBrowser() {
+  await ctx.close().catch(() => {});
+  if (cdpBrowser) await cdpBrowser.close().catch(() => {});
+}
+const pauseBetween = (minMs, maxMs) => page.waitForTimeout(minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1)));
+const isBlocked = () => page.evaluate(() => /blocked|fortiweb|attack|denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 500))).catch(() => false);
 async function abortBlocked() {
   console.log('WAF BLOCK — aborting (exit 3); re-run later to resume.');
-  await ctx.close().catch(() => {});
+  await closeBrowser();
   process.exit(3);
 }
 
@@ -62,7 +82,7 @@ async function pickOption(sel, name) {
   const opts = await page.evaluate((sel) => Array.from(document.querySelector(sel).options).map((o) => ({ value: o.value, text: o.text.trim() })), sel);
   const n = name.trim().toLowerCase();
   const hit = opts.find((o) => o.text.toLowerCase() === n || o.text.split(':')[0].trim().toLowerCase() === n);
-  if (!hit) { console.log(`no ${sel} option "${name}"; have: ${opts.map((o) => o.text).join(', ')}`); await ctx.close(); process.exit(1); }
+  if (!hit) { console.log(`no ${sel} option "${name}"; have: ${opts.map((o) => o.text).join(', ')}`); await closeBrowser(); process.exit(1); }
   await page.selectOption(sel, hit.value);
   return hit;
 }
@@ -86,7 +106,7 @@ if (legacy) {
   codes = { district: '15', taluka: '03', village: '029' };
   catalog = JSON.parse(readFileSync(REPO + '/data/catalog/survey-catalog.json', 'utf8'));
 } else {
-  const CAT = `${REPO}/data/catalog/village-surveys/ircms-${VILLAGE}.json`;
+  const CAT = `${REPO}/data/catalog/village-surveys/ircms-${STATE_TAG}.json`;
   if (existsSync(CAT)) {
     catalog = JSON.parse(readFileSync(CAT, 'utf8'));
     codes = catalog.codes;
@@ -115,18 +135,19 @@ if (legacy) {
   corpusDir = `${REPO}/oldoutput/corpus/${title(catalog.district)}/${title(catalog.taluka)}/${title(catalog.village)}`;
   configureStore({
     out: corpusDir,
-    state: `${REPO}/output/_village-state/ircms-${VILLAGE}.json`,
-    index: `${REPO}/output/_village-state/ircms-${VILLAGE}.index.csv`,
+    state: `${REPO}/output/_village-state/ircms-${STATE_TAG}.json`,
+    index: `${REPO}/output/_village-state/ircms-${STATE_TAG}.index.csv`,
   });
   ensureOut();
   console.log(`corpus: ${corpusDir}`);
 }
 
-const targets = only
+const pendingRows = only
   ? catalog.rows.filter((r) => r.normalized === only)
-  : catalog.rows.slice(from);
-if (!targets.length) { console.log('no targets (bad --only?)'); await ctx.close(); process.exit(1); }
-console.log(`${targets.length} surveys to process (${catalog.count} in village ${VILLAGE})`);
+  : catalog.rows.slice(from).filter((r) => !isDone(r.normalized));
+const targets = maxPending > 0 && !only ? pendingRows.slice(0, maxPending) : pendingRows;
+if (only && !targets.length) { console.log('no targets (bad --only?)'); await closeBrowser(); process.exit(1); }
+console.log(`${targets.length} pending surveys to process (${catalog.count} in village ${STATE_TAG})`);
 
 async function ensureGeo() {
   const ok = await page.evaluate((v) =>
@@ -134,6 +155,7 @@ async function ensureGeo() {
   , codes.village).catch(() => false);
   if (ok) return;
   await page.goto(PAGE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  if (await isBlocked()) await abortBlocked();
   await page.waitForSelector('input[name="_token"]', { state: 'attached', timeout: 30000 });
   await page.selectOption('#sel_district', codes.district);
   await page.waitForFunction(() => document.querySelector('#sel_taluka')?.options.length > 1, { timeout: 20000 });
@@ -143,41 +165,72 @@ async function ensureGeo() {
   await page.waitForFunction(() => document.querySelector('#sel_survey_no')?.options.length > 1, { timeout: 25000 });
 }
 
+let consecutiveErrors = 0, consecutiveDrops = 0, remainingAllDone = true;
 for (let i = 0; i < targets.length; i++) {
   const key = targets[i].normalized;
-  const tag = `[${from + i + 1}/${catalog.count}] ${key}`;
+  const tag = `[${i + 1}/${targets.length}] ${key}`;
   if (isDone(key)) { console.log(`${tag} done — skip`); continue; }
   if (await isBlocked()) await abortBlocked();
 
+  let hadCases = false;
   try {
     await ensureGeo();
     await page.selectOption('#sel_survey_no', targets[i].value);
     await page.evaluate(() => { const tb = document.querySelector('#surveylist_table tbody'); if (tb) tb.innerHTML = ''; });
 
     const outcome = await searchWithAutoCaptcha(page);
-    if (outcome.kind === 'rows') {
+    if (outcome.kind === 'blocked') {
+      await abortBlocked();
+    } else if (outcome.kind === 'conn_drop') {
+      console.log(`${tag} CONN DROP: ${outcome.err}`);
+      try {
+        await page.goto(PAGE_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        if (await isBlocked()) await abortBlocked();
+        consecutiveDrops = 0;
+        if (++consecutiveErrors >= 5) { console.log('5 consecutive errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
+      } catch (ge) {
+        if (/ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED/i.test(ge.message)) {
+          if (++consecutiveErrors >= 5) { console.log('5 consecutive offline errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
+        } else if (++consecutiveDrops >= 2) {
+          console.log('Repeated connection drops on fetch + probe — treating as WAF block (exit 3).');
+          await abortBlocked();
+        }
+      }
+      remainingAllDone = false;
+      continue;
+    } else if (outcome.kind === 'rows') {
+      hadCases = true;
+      consecutiveDrops = 0;
       console.log(`${tag} ${outcome.rows} cases — scraping…`);
       // Open details by KEY (form submit → new tab), not row clicks: the rebuilt
       // table's click can stall under Playwright; the key path never touches the UI.
-      const cases = await extractCaseList(page);
-      await processCases(ctx, page, key, cases, (c) => openDetailByKey(ctx, page, c), (m) => console.log(m), { village: VILLAGE });
+      const cases = outcome.cases || (await extractCaseList(page));
+      const res = await processCases(ctx, page, key, cases, (c) => openDetailByKey(ctx, page, c), (m) => console.log(m), { village: VILLAGE });
+      if (res.error) { remainingAllDone = false; consecutiveErrors++; }
+      else consecutiveErrors = 0;
     } else if (outcome.kind === 'norecord' && outcome.msg === 'bad response') {
       // Non-JSON reply to the search POST: the WAF's block page, not "no cases". Never mark done.
       await abortBlocked();
     } else if (outcome.kind === 'norecord') {
+      consecutiveDrops = 0; consecutiveErrors = 0;
       console.log(`${tag} no cases`);
       markSurvey(key, { status: 'done', case_count: 0, orders: 0, note: 'no_cases', finished_at: new Date().toISOString() });
     } else {
+      consecutiveDrops = 0; remainingAllDone = false;
       console.log(`${tag} ERROR: ${outcome.err}`);
       markSurvey(key, { status: 'error', error: outcome.err });
+      if (++consecutiveErrors >= 5) { console.log('5 consecutive errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
     }
   } catch (e) {
     if (await isBlocked()) await abortBlocked();
+    consecutiveDrops = 0; remainingAllDone = false;
     console.log(`${tag} EXCEPTION: ${e.message.split('\n')[0]}`);
     markSurvey(key, { status: 'error', error: e.message.split('\n')[0] });
-    await page.waitForTimeout(4000);
+    if (++consecutiveErrors >= 5) { console.log('5 consecutive errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
+    await page.waitForTimeout(3000);
   }
-  await jitter(1500); // gentle — never a metronome
+  if (i < targets.length - 1) await pauseBetween(hadCases ? 900 : jitMin, hadCases ? 1500 : jitMax);
 }
-console.log('VILLAGE RUNNER DONE');
-await ctx.close();
+const allDoneNow = only ? remainingAllDone : catalog.rows.slice(from).every((r) => isDone(r.normalized));
+console.log(allDoneNow ? 'VILLAGE RUNNER DONE' : 'SESSION COMPLETE (more surveys remain)');
+await closeBrowser();
