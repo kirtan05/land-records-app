@@ -81,6 +81,19 @@ object EntriesStore {
         android.util.Log.i("LR", "EntriesStore: wrote ${items.size} entries -> ${dir.absolutePath}")
     }
 
+    /**
+     * Rewrites entries.json from [items] alone, touching no entry PDF — the restore
+     * projection's counterpart to `save`, which is `save`'s last two lines lifted out.
+     */
+    suspend fun writeManifest(
+        context: Context,
+        district: String, taluka: String, village: String, surveyNo: String,
+        items: List<EntryItem>,
+    ) = withContext(Dispatchers.IO) {
+        val dir = dir(context, district, taluka, village, surveyNo).apply { mkdirs() }
+        File(dir, MANIFEST).writeText(toJson(items))
+    }
+
     /** Reads entries.json for a survey (empty list if nothing has been captured yet). */
     suspend fun read(
         context: Context,

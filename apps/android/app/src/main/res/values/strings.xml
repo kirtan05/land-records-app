@@ -38,8 +38,6 @@
     <!-- Survey detail -->
     <string name="survey_gu">સર્વે</string>
     <string name="survey_en">Survey</string>
-    <string name="records_gu">રેકોર્ડ</string>
-    <string name="records_en">Records</string>
     <string name="action_view_gu">જુઓ</string>
     <string name="action_view_en">View</string>
     <string name="action_regenerate_gu">ફરી PDF</string>
@@ -52,8 +50,6 @@
     <string name="get_more_records_en">Get more records</string>
     <string name="not_fetched_gu">હજી મેળવ્યું નથી</string>
     <string name="not_fetched_en">Not fetched yet</string>
-    <string name="just_added_gu">હમણાં ઉમેર્યું</string>
-    <string name="just_added_en">Just added</string>
     <string name="as_of_gu">ની સ્થિતિએ</string>
     <string name="as_of_en">As of</string>
 
@@ -104,20 +100,6 @@
     <string name="rt_ircms_en">Land Cases (iRCMS)</string>
 
     <!-- Fetch -->
-    <string name="fetch_banner_gu">નીચે દેખાતો કોડ લખો અને \'Get Record Detail\' દબાવો</string>
-    <string name="fetch_banner_en">Type the code below, then tap Get Record Detail</string>
-    <string name="fetch_saving_gu">તમારી લાઇબ્રેરીમાં સાચવી રહ્યાં છીએ…</string>
-    <string name="fetch_saving_en">Saving to your library…</string>
-    <string name="fetch_step_read_gu">પાનું વાંચી રહ્યાં છીએ</string>
-    <string name="fetch_step_read_en">Reading the page</string>
-    <string name="fetch_step_pdf_gu">PDF બનાવી રહ્યાં છીએ</string>
-    <string name="fetch_step_pdf_en">Building the PDF</string>
-    <string name="fetch_step_file_gu">લાઇબ્રેરીમાં ફાઇલ કરી રહ્યાં છીએ</string>
-    <string name="fetch_step_file_en">Filing in your library</string>
-    <string name="save_failed_gu">સાચવી શકાયું નહીં</string>
-    <string name="save_failed_en">Couldn\'t save the record</string>
-    <string name="action_retry_gu">ફરી પ્રયાસ કરો</string>
-    <string name="action_retry_en">Retry</string>
 
     <!-- Add / Edit property -->
     <string name="survey_numbers_gu">સર્વે નંબર</string>
@@ -162,6 +144,8 @@
     <string name="theme_system_en">System</string>
     <string name="backup_gu">બેકઅપ અને નિકાસ</string>
     <string name="backup_en">Backup &amp; export</string>
+    <string name="backfill_gu">ડેટા પાછો લાવો</string>
+    <string name="backfill_en">Backfill data</string>
     <string name="pdf_layout_gu">PDF લેઆઉટ</string>
     <string name="pdf_layout_en">PDF layout</string>
     <string name="about_gu">એપ વિશે</string>

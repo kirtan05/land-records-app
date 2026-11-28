@@ -33,11 +33,34 @@ export function open(path) {
 
 export function createTables(db) {
   for (const t of SYNC_TABLES) {
-    const defs = allCols(t).map((c) => (c === 'uid' ? 'uid TEXT PRIMARY KEY' : `${c} ${colType(c)}`));
+    const cols = allCols(t);
+    const defs = cols.map((c) => (c === 'uid' ? 'uid TEXT PRIMARY KEY' : `${c} ${colType(c)}`));
     db.exec(`CREATE TABLE IF NOT EXISTS ${t} (${defs.join(', ')})`);
+    // CREATE TABLE IF NOT EXISTS cannot widen a table that already exists, so a column added to
+    // SyncSchema would otherwise be invisible on every database created before it and every write
+    // would fail with "no such column". Adding it here means a schema addition never requires a
+    // wipe — which matters because the same rule is mirrored in SyncDb.kt and a phone cannot be
+    // told to start over. SQLite's ADD COLUMN is O(1) and appends, so column ORDER on disk may
+    // differ from SyncSchema's; nothing may depend on disk order (the content hash uses
+    // syncedCols(), which is explicitly ordered).
+    const have = new Set(db.prepare(`PRAGMA table_info(${t})`).all().map((r) => r.name));
+    for (const c of cols) {
+      if (!have.has(c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${colType(c)}`);
+    }
     // Every table is swept by updated_at during an incremental export.
     db.exec(`CREATE INDEX IF NOT EXISTS ${t}_updated ON ${t}(updated_at)`);
   }
+  // Join keys the app's LandQueries reads on. Not schema content — they change no
+  // content_hash — but without them every library render is a full table scan. Mirrored in
+  // apps/android/.../data/sync/SyncDb.kt; the two createTables must stay identical.
+  db.exec('CREATE INDEX IF NOT EXISTS place_name_place ON place_name(place_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS survey_place ON survey(place_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS record_set_survey ON record_set(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS vf_scan_survey ON vf_scan(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS entry_survey ON entry(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS ircms_case_survey ON ircms_case(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS deed_link_survey ON deed_link(survey_uid)');
+  db.exec('CREATE INDEX IF NOT EXISTS mark_target ON mark(target_uid)');
 }
 
 export function rowsByUid(db, table, uids) {

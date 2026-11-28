@@ -5,6 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 export const REPO = process.env.IRMSC_ROOT
-  || resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export default REPO;

@@ -97,7 +97,7 @@ object Vf712Injection {
      * After a Select postback: the absolute PDFView1.aspx URL from the embedded viewer,
      * with the '#toolbar=0' fragment stripped. '' if this row produced no embed.
      */
-    fun readPdfUrlJs(): String = """
+    fun  readPdfUrlJs(): String = """
     (function(){
       try {
         var el = document.querySelector('object.literal_pdf[data], object[type="application/pdf"][data], embed[type="application/pdf"][src], iframe[src*="PDFView1"]');

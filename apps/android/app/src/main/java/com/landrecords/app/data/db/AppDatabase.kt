@@ -1,63 +1,86 @@
 package com.landrecords.app.data.db
 
 import android.content.Context
-import androidx.room.Database
-import androidx.room.Room
-import androidx.room.RoomDatabase
-import androidx.room.TypeConverters
-import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import com.landrecords.app.data.sync.SyncDb
+import com.landrecords.app.data.sync.SyncSchema
+import com.landrecords.app.fetch.FetchQueue
 
-@Database(
-    entities = [PropertyEntity::class, SurveyEntity::class, RecordEntity::class],
-    version = 3,
-    exportSchema = false,
-)
-@TypeConverters(Converters::class)
-abstract class AppDatabase : RoomDatabase() {
-    abstract fun propertyDao(): PropertyDao
-    abstract fun surveyDao(): SurveyDao
-    abstract fun recordDao(): RecordDao
+/**
+ * The database. ONE schema: the 16 synced tables from SyncSchema, and nothing else.
+ *
+ * Room is gone from this file. The synced tables are raw SQL, not entities, so a Room
+ * `@Database` had nothing left to describe — and an empty `entities` list is a kapt processor
+ * ERROR, not a warning. What Room actually provided here was the connection, the threading and
+ * the SupportSQLiteDatabase handle that SyncDb already writes through, so that is all that is
+ * kept: a plain open helper. Reads are hand-written in LandQueries; writes go through
+ * SyncDb.merge. `openHelper.writableDatabase` is unchanged, which is why every existing caller
+ * compiles untouched.
+ *
+ * Version 4, NOT 1. Opening at 1 over the existing Room database (user_version = 3) fires
+ * onDowngrade, which drops every table — correct for a deliberate uninstall, but the in-app
+ * updater offers this build to EVERY install, so anyone who simply tapped "update" would reach
+ * the cutover's point of no return by accident, before ever being told to export. Opening at 4
+ * makes that path an UPGRADE: the 16 synced tables already exist, createTables widens them
+ * in place, and the rows on the device survive. Backfill then merges the laptop's corpus on top
+ * instead of replacing it. The uninstall becomes optional rather than load-bearing, which
+ * removes the only irreversible step in the whole cutover.
+ *
+ * The legacy trio goes by an explicit DROP in onUpgrade, not by a rebuild: it is the one thing
+ * this version genuinely removes, and saying so is clearer than inferring it from a version gap.
+ * onDowngrade keeps rebuild() — a downgrade can only mean someone side-loaded over a newer
+ * install, and there is no migration path backwards.
+ */
+class AppDatabase private constructor(val openHelper: SupportSQLiteOpenHelper) {
 
     companion object {
         @Volatile private var instance: AppDatabase? = null
 
-        /**
-         * v1 → v2: add the nullable `mark` colour column to records. A real migration (not a
-         * destructive fallback) so dad's already-fetched surveys/records survive the update —
-         * a wipe would orphan every PDF he pulled after the seeded install.
-         */
-        private val MIGRATION_1_2 = object : Migration(1, 2) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE records ADD COLUMN mark TEXT")
+        private val callback = object : SupportSQLiteOpenHelper.Callback(4) {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                SyncDb.createTables(db)
+                FetchQueue.createTable(db)
             }
-        }
 
-        /**
-         * v2 → v3: add the synced tables (docs/specs/2026-08-14-unified-db-and-autofetch-design.md
-         * §1–§3). Purely additive — every existing table is untouched, so dad's already-fetched
-         * surveys, records and marks survive. The new tables start empty and are populated by
-         * the migration in [com.landrecords.app.data.sync.LegacyMigration], which is re-runnable
-         * and can therefore be retried if it is interrupted.
-         *
-         * The schema is generated from SyncSchema rather than written out here, so the app and
-         * the desktop cannot drift apart by a typo in a CREATE TABLE.
-         */
-        private val MIGRATION_2_3 = object : Migration(2, 3) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                com.landrecords.app.data.sync.SyncDb.createTables(db)
+            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                // Keep every synced row. createTables is idempotent AND widens an existing table,
+                // so a device arriving from v1/v2/v3 keeps its 16 tables and simply gains any
+                // column added since (record_set.blob_sha, today).
+                SyncDb.createTables(db)
+                FetchQueue.createTable(db)
+                // The legacy trio is what this version removes. Their data is not migrated:
+                // every row worth having is re-fetched on the laptop and restored from R2, and
+                // the survey numbers themselves come from the handover export.
+                db.execSQL("DROP TABLE IF EXISTS records")
+                db.execSQL("DROP TABLE IF EXISTS surveys")
+                db.execSQL("DROP TABLE IF EXISTS properties")
+            }
+
+            override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                rebuild(db)
+            }
+
+            private fun rebuild(db: SupportSQLiteDatabase) {
+                for (t in SyncSchema.SYNC_TABLES) db.execSQL("DROP TABLE IF EXISTS $t")
+                db.execSQL("DROP TABLE IF EXISTS properties")
+                db.execSQL("DROP TABLE IF EXISTS surveys")
+                db.execSQL("DROP TABLE IF EXISTS records")
+                onCreate(db)
             }
         }
 
         fun get(context: Context): AppDatabase =
             instance ?: synchronized(this) {
-                instance ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    "land_records.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
-                    .fallbackToDestructiveMigration()
-                    .build().also { instance = it }
+                instance ?: AppDatabase(
+                    FrameworkSQLiteOpenHelperFactory().create(
+                        SupportSQLiteOpenHelper.Configuration.builder(context.applicationContext)
+                            .name("land_records.db")
+                            .callback(callback)
+                            .build(),
+                    ),
+                ).also { instance = it }
             }
     }
 }

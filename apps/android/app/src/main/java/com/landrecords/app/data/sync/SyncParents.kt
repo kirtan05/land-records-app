@@ -2,18 +2,18 @@ package com.landrecords.app.data.sync
 
 import android.content.Context
 import androidx.sqlite.db.SupportSQLiteDatabase
-import com.landrecords.app.data.db.PropertyEntity
-import com.landrecords.app.data.db.SurveyEntity
+import com.landrecords.app.data.SurveyRow
 import com.landrecords.app.data.identity.Identity
 
 /**
  * Writes the PLACE and SURVEY *parent* sync rows.
  *
  * DB review B1: the only writer of `place`/`place_name`/`survey`/`survey_alias` used to be
- * [LegacyMigration], which runs once at upgrade. A property added — or a survey fetched — after
- * that wrote only Room, so a later fetch emitted synced *children* (`record_set`, `vf_scan`,
- * `entry`, `ircms_case`, `deed_link`) keyed to a `survey_uid` whose `survey`/`place` rows did not
- * exist. Exported, those are orphans the other device cannot reconstruct.
+ * the now-deleted LegacyMigration, which ran once at the v2→v3 upgrade. A property added — or a
+ * survey fetched — after that wrote only Room, so a later fetch emitted synced *children*
+ * (`record_set`, `vf_scan`, `entry`, `ircms_case`, `deed_link`) keyed to a `survey_uid` whose
+ * `survey`/`place` rows did not exist. Exported, those are orphans the other device cannot
+ * reconstruct.
  *
  * The row BUILDERS here are the single definition of each parent row's shape, called by the
  * migration, the add path, and the filer alike, so the three can never drift. Everything is
@@ -76,40 +76,77 @@ object SyncParents {
         }
 
     /**
-     * Upsert place + survey parents for a property and its surveys, keyed off the SAME placeId
-     * every other resolver uses (see [LegacyMigration.placeIdOf]). Call from the add path and
-     * before filing a fetched child. Runs on the caller's dispatcher; failures are the caller's
-     * to swallow (a missing parent is a sync-completeness issue, never a reason to fail an add or
-     * a fetch).
+     * Upsert place + survey parents for a newly-added village and its (brand new) survey
+     * numbers, keyed off the SAME placeId every other resolver uses (see
+     * [com.landrecords.app.data.place.PlaceResolve.placeIdOf]). Call from the add path only —
+     * [surveyNos] must already be filtered to the numbers that don't exist yet (the caller's
+     * dedup), because this writes area/assessment/tenure/land_use/as_of as null and a re-write
+     * of an existing survey would clobber real fetched metadata back to blank. Runs on the
+     * caller's dispatcher; failures are the caller's to swallow (a missing parent is a
+     * sync-completeness issue, never a reason to fail an add).
      */
     suspend fun upsert(
         context: Context,
         db: SupportSQLiteDatabase,
-        property: PropertyEntity,
-        surveys: List<SurveyEntity>,
+        district: String, taluka: String, village: String,
+        districtGu: String, talukaGu: String, villageGu: String,
+        surveyNos: List<String>,
     ) {
         SyncDb.createTables(db)
-        val codes = LegacyMigration.resolveCodesBoth(
-            context, property.district, property.taluka, property.village,
-            property.districtGu, property.talukaGu, property.villageGu,
+        val codes = com.landrecords.app.data.place.PlaceResolve.resolveCodesBoth(
+            context, district, taluka, village, districtGu, talukaGu, villageGu,
         )
         val placeId = if (codes != null) Identity.placeId(codes.first, codes.second, codes.third)
-        else Identity.provisionalPlaceId(property.district, property.taluka, property.village)
+        else Identity.provisionalPlaceId(district, taluka, village)
 
         merge(db, "place", listOf(placeRow(placeId, codes)))
-        merge(db, "place_name", placeNameRows(
-            placeId, property.district, property.taluka, property.village,
-            property.districtGu, property.talukaGu, property.villageGu,
-        ))
-        for (s in surveys) {
-            val token = Identity.surveyToken(s.surveyNo)
+        merge(db, "place_name", placeNameRows(placeId, district, taluka, village, districtGu, talukaGu, villageGu))
+        for (no in surveyNos) {
+            val token = Identity.surveyToken(no)
             if (token.isEmpty()) continue
             val surveyUid = "$placeId/$token"
+            merge(db, "survey", listOf(surveyRow(placeId, surveyUid, token, no, null, null, null, null, null)))
+            merge(db, "survey_alias", aliasRows(surveyUid, no))
+        }
+    }
+
+    /** The six place names a fetch has on hand — English (or the fallback [PlaceRow.englishName]
+     *  already resolved) and Gujarati, one triple each. Never cascade codes: a fetch has none to
+     *  offer, see [upsert]. */
+    data class PlaceNames6(
+        val district: String, val taluka: String, val village: String,
+        val districtGu: String, val talukaGu: String, val villageGu: String,
+    )
+
+    /**
+     * The fetch-time overload: the place already exists (its uid came off an already-resolved
+     * survey row), so this only re-merges `place_name` + `survey` + `survey_alias` — content
+     * that is idempotent when it agrees with what is already stored, which it does here since
+     * [names] came from the SAME [com.landrecords.app.data.PlaceRow] the caller read.
+     *
+     * Deliberately does NOT touch the `place` row's district/taluka/village codes: unlike
+     * [upsert]'s add-path overload, a fetch has no cascade codes to resolve, and writing this
+     * row would overlay null over codes the add path already set — a data-losing "idempotent"
+     * write that isn't. The `place` row itself is the add path's job alone.
+     */
+    fun upsert(
+        db: SupportSQLiteDatabase,
+        placeId: String,
+        names: PlaceNames6,
+        surveys: List<SurveyRow>,
+    ) {
+        SyncDb.createTables(db)
+        merge(db, "place_name", placeNameRows(
+            placeId, names.district, names.taluka, names.village,
+            names.districtGu, names.talukaGu, names.villageGu,
+        ))
+        for (s in surveys) {
+            if (s.token.isEmpty()) continue
             merge(db, "survey", listOf(surveyRow(
-                placeId, surveyUid, token, s.surveyNo,
+                placeId, s.uid, s.token, s.surveyNo,
                 s.area, s.assessment, s.tenure, s.landUse, s.asOf,
             )))
-            merge(db, "survey_alias", aliasRows(surveyUid, s.surveyNo, s.normalized))
+            merge(db, "survey_alias", aliasRows(s.uid, s.surveyNo))
         }
     }
 

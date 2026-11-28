@@ -1,11 +1,8 @@
 package com.landrecords.app.fetch
 
 import android.content.Context
-import com.landrecords.app.data.db.PropertyEntity
-import com.landrecords.app.data.db.SurveyEntity
 import com.landrecords.app.data.identity.Identity
 import com.landrecords.app.data.storage.VfScansStore
-import com.landrecords.app.data.sync.LegacyMigration
 import com.landrecords.app.data.sync.OldSurveyMatcher
 import com.landrecords.app.data.sync.SyncDb
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +19,11 @@ import kotlinx.coroutines.withContext
  *
  * Old numbers are compared by their canonical token, so `174/1`, `174/૧` and `174 / 1` are the
  * same decision.
+ *
+ * Task 10: every function here takes the survey_uid directly. It used to take a legacy Room
+ * survey/property row PAIR purely to re-derive that uid — the ONLY thing this file needed from
+ * them — so the callers (the fetch filer, and the still-legacy VF-7/12 curation screens) now
+ * compute the uid themselves and this file never imports a Room entity type at all.
  */
 object Vf712Curation {
 
@@ -55,12 +57,9 @@ object Vf712Curation {
      */
     suspend fun proposeCandidates(
         context: Context,
-        survey: SurveyEntity,
-        property: PropertyEntity,
+        surveyUid: String,
         oldSurveys: Collection<String>,
     ) = withContext(Dispatchers.IO) {
-        val placeId = LegacyMigration.placeIdOf(context, property)
-        val surveyUid = Identity.surveyUid(placeId, survey.surveyNo)
         val d = db(context)
         SyncDb.createTables(d)
         val rows = oldSurveys
@@ -82,17 +81,19 @@ object Vf712Curation {
      * the visible tree so the screen reflects it immediately. Written through the merge engine, so
      * the same decision syncs to the laptop as one row.
      *
+     * [district]/[taluka]/[village] are the folder names the visible tree is keyed on — the SAME
+     * strings the caller used to file the scans in the first place, so this can find them again
+     * without re-deriving a name a second way.
+     *
      * @return the number of scan files removed (0 for keep).
      */
     suspend fun decide(
         context: Context,
-        survey: SurveyEntity,
-        property: PropertyEntity,
+        surveyUid: String,
+        district: String, taluka: String, village: String, surveyNo: String,
         oldSurveyRaw: String,
         keep: Boolean,
     ): Int = withContext(Dispatchers.IO) {
-        val placeId = LegacyMigration.placeIdOf(context, property)
-        val surveyUid = Identity.surveyUid(placeId, survey.surveyNo)
         val oldToken = Identity.surveyToken(oldSurveyRaw)
         val state = if (keep) OldSurveyMatcher.State.CONFIRMED else OldSurveyMatcher.State.REJECTED
 
@@ -107,9 +108,7 @@ object Vf712Curation {
         // Delete: pull the rejected old number's scans out of the visible manifest + files (the
         // bytes stay content-addressed in the blob store, so a re-keep is free), and tombstone the
         // matching vf_scan rows so a merge cannot resurrect them.
-        val removed = VfScansStore.removeByOldSurvey(
-            context, property.district, property.taluka, property.village, survey.surveyNo, oldToken,
-        )
+        val removed = VfScansStore.removeByOldSurvey(context, district, taluka, village, surveyNo, oldToken)
         val scanRows = SyncDb.allRows(d, "vf_scan")
             .filter { it["survey_uid"] == surveyUid }
             .filter { Identity.surveyToken(it["old_survey"] as? String ?: "") == oldToken }

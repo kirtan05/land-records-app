@@ -1,30 +1,31 @@
 package com.landrecords.app.fetch
 
 import android.content.Context
+import com.landrecords.app.data.LandQueries
 import com.landrecords.app.data.LandRecordsRepository
-import com.landrecords.app.data.db.PropertyEntity
-import com.landrecords.app.data.db.SurveyEntity
+import com.landrecords.app.data.PlaceRow
+import com.landrecords.app.data.SurveyRow
 import com.landrecords.app.data.identity.Identity
 import com.landrecords.app.data.model.RecordType
+import com.landrecords.app.data.storage.BlobStore
 import com.landrecords.app.data.storage.CasesStore
 import com.landrecords.app.data.storage.DeedsStore
 import com.landrecords.app.data.storage.LibraryWriter
 import com.landrecords.app.data.sync.SyncDb
+import com.landrecords.app.data.sync.SyncParents
 import com.landrecords.app.web.DeedsDownloader
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Files what a driver captured — the half of §6 that turns bytes into rows.
  *
- * Deliberately separate from the drivers: a driver knows about a website, this knows about the
- * library. It writes BOTH representations, and that is the point of the whole spec —
- *
- *  - the **visible tree** (`Documents/LandRecords/…`) and the legacy Room rows, so the UI dad
- *    already uses keeps working exactly as before, and
- *  - the **synced tables**, keyed by uid, so the same record fetched on the laptop merges
- *    instead of duplicating.
- *
- * Writing only the first is what the app did before; writing only the second would break the UI.
+ * Task 10: this used to write BOTH the legacy Room rows (via `repo.saveFetchedRecord` and
+ * `repo.updateSurveyMeta`, keyed on a Room row id) AND the synced tables — two rows for one
+ * fact, kept in step by hand. Room's half is deleted here, not merely stopped: `saveFetchedRecord`
+ * and `updateSurveyMeta` are themselves deleted in Task 11 and nothing may still call them. The
+ * synced `record_set`/`survey` rows are now the ONLY record of a fetch, and `writeRecord`'s
+ * folder names come from exactly one place — [PlaceRow.englishName] — never re-derived here.
  */
 class FetchFiler(
     private val context: Context,
@@ -36,40 +37,43 @@ class FetchFiler(
         com.landrecords.app.data.db.AppDatabase.get(context).openHelper.writableDatabase
     }
 
-    /** Resolve a queue item's survey_uid back to the Room rows the visible tree is keyed on. */
-    suspend fun resolve(surveyUid: String): Pair<SurveyEntity, PropertyEntity>? {
-        val token = surveyUid.substringAfterLast('/')
-        val properties: List<PropertyEntity> = repo.observeProperties().first()
-        for (property in properties) {
-            val placeId = placeIdFor(property)
-            if (!surveyUid.startsWith("$placeId/")) continue
-            val surveys: List<SurveyEntity> = repo.observeSurveys(property.id).first()
-            // Compare on the CANONICAL token computed from surveyNo, not on the stored
-            // `normalized` column: the migration rewrites that column, but a database that has
-            // not been migrated yet still holds old-tokenizer values, and a queued fetch must
-            // not be silently dropped just because the row is stale.
-            val survey = surveys.firstOrNull {
-                Identity.surveyToken(it.surveyNo) == token || it.normalized == token
-            }
-            if (survey != null) return survey to property
-        }
-        return null
+    /** The queue item's survey_uid IS the row key — no scan, no re-derivation, no drift. */
+    suspend fun resolve(surveyUid: String): SurveyRow? = withContext(Dispatchers.IO) {
+        SyncDb.rowsByUid(db, "survey", listOf(surveyUid))[surveyUid]
+            ?.takeIf { (it["deleted"] as? Number)?.toInt() != 1 }
+            ?.let(LandQueries::toSurvey)
     }
+
+    /** The place row behind a survey uid. Its English names are the folder names — see
+     *  PlaceRow.englishName, the ONE answer (Task 6 Step 6). Never re-derive a folder name here. */
+    suspend fun place(surveyUid: String): PlaceRow? =
+        repo.placeById(surveyUid.substringBeforeLast('/'))
 
     /**
      * Ensure the place + survey PARENT sync rows exist before any child row is written (DB review
-     * B1). Idempotent and best-effort: a missing parent is a sync-completeness issue, never a
-     * reason to fail a fetch.
+     * B1). By this point in the cutover the survey/place rows [resolve]/[place] just read almost
+     * always already satisfy this — a queued surveyUid only exists because SOME earlier write
+     * (the add path, or an imported sync row) already created them — so this is now a defensive
+     * best-effort re-merge, not the sole writer it was. It deliberately does NOT touch the
+     * `place` row's cascade codes: a fetch has no cascade codes to offer, and writing null over
+     * ones already resolved by the add path would be a silent data loss the size of a codes
+     * column, not an idempotent no-op.
      */
-    suspend fun ensureParents(survey: SurveyEntity, property: PropertyEntity) {
+    suspend fun ensureParents(surveyUid: String) {
         runCatching {
-            com.landrecords.app.data.sync.SyncParents.upsert(context, db, property, listOf(survey))
+            val survey = resolve(surveyUid) ?: return@runCatching
+            val p = place(surveyUid) ?: return@runCatching
+            val names = SyncParents.PlaceNames6(
+                district = p.englishName(context, PlaceRow.Level.DISTRICT),
+                taluka = p.englishName(context, PlaceRow.Level.TALUKA),
+                village = p.englishName(context, PlaceRow.Level.VILLAGE),
+                districtGu = p.districtGu.orEmpty(),
+                talukaGu = p.talukaGu.orEmpty(),
+                villageGu = p.villageGu.orEmpty(),
+            )
+            SyncParents.upsert(db, survey.placeId, names, listOf(survey))
         }.onFailure { android.util.Log.w("LR", "sync parents (fetch) failed: ${it.message}") }
     }
-
-    /** Delegates to the ONE resolver — see [LegacyMigration.placeIdOf]. */
-    fun placeIdFor(property: PropertyEntity): String =
-        com.landrecords.app.data.sync.LegacyMigration.placeIdOf(context, property)
 
     /**
      * File an AnyRoR capture. One page yields the integrated record, the VF-6 entry list and the
@@ -78,67 +82,92 @@ class FetchFiler(
     suspend fun fileAnyRor(
         surveyUid: String,
         recordType: RecordType,
-        survey: SurveyEntity,
-        property: PropertyEntity,
+        survey: SurveyRow,
+        place: PlaceRow,
         capture: AnyRorDriver.Capture,
     ): Boolean = runCatching {
-        val filed = writer.writeRecord(
-            district = property.district, taluka = property.taluka, village = property.village,
+        // The PDF path is not recorded anywhere: it is a LOCAL fact (two machines' identical
+        // records must not differ over it) and Survey Detail derives it the same way Task 8 does.
+        writer.writeRecord(
+            district = place.englishName(context, PlaceRow.Level.DISTRICT),
+            taluka = place.englishName(context, PlaceRow.Level.TALUKA),
+            village = place.englishName(context, PlaceRow.Level.VILLAGE),
             surveyNo = survey.surveyNo, type = recordType,
             pdfBytes = capture.pdf, rawHtml = capture.rawHtml,
         )
-        repo.saveFetchedRecord(
-            survey.id, recordType, docCount = 1,
-            pdfPath = filed.pdfPath, sourcePath = filed.sourcePath,
-        )
 
-        // Header metadata (area / આકાર / tenure / land use) for the survey card.
+        // Header metadata (area / આકાર / tenure / land use) onto the synced survey row.
         if (capture.summaryJson.isNotBlank()) {
             runCatching {
-                val o = org.json.JSONObject(capture.summaryJson.ifBlank { "{}" })
-                repo.updateSurveyMeta(
-                    surveyId = survey.id,
-                    area = o.optString("area"), assessment = o.optString("assessment"),
-                    tenure = o.optString("tenure"), landUse = o.optString("landUse"),
-                    asOf = o.optString("asOf"),
-                )
+                updateSurveyMeta(surveyUid, org.json.JSONObject(capture.summaryJson.ifBlank { "{}" }))
             }
         }
 
-        // The synced row. `doc_count`/`as_of` are content; the PDF path and fetched_at are NOT
-        // — they are local facts and would make two machines' identical records differ.
+        // The captured page, content-addressed — store the RAW HTML's sha (land.mjs:918), not
+        // the PDF's: the PDF is a render, the page is the record. Without this a restore on
+        // another device downloads a document it cannot identify.
+        val blobSha = BlobStore.put(context, capture.rawHtml.toByteArray(Charsets.UTF_8))
+        mergeRecordSet(surveyUid, recordType, docCount = 1, blobSha = blobSha)
+
+        // Deeds ride the same type-8 page — no separate fetch (§6, and the memory note).
+        if (recordType == RecordType.INTEGRATED) {
+            runCatching { fileDeeds(surveyUid, survey, place, capture, blobSha) }
+                .onFailure { android.util.Log.w("LR", "deeds side-save failed: ${it.message}") }
+            runCatching { fileEntries(surveyUid, survey, place, capture) }
+                .onFailure { android.util.Log.w("LR", "entries side-save failed: ${it.message}") }
+        }
+        true
+    }.onFailure { android.util.Log.e("LR", "fileAnyRor failed", it) }.getOrDefault(false)
+
+    /**
+     * Header metadata (area / આકાર / tenure / land use) onto the synced survey row.
+     *
+     * Read-modify-overlay, then stamp, then merge — the Global Constraint. A bare UPDATE would
+     * leave content_hash stale and updated_at unmoved, so the row would read as UNCHANGED to
+     * MergeEngine and either never propagate or lose to R2 on the next merge. Blank strings are
+     * dropped rather than written: org.json's optString returns "" for a missing key, and ""
+     * is not the same statement as "we did not read one" — CLAUDE.md's unknown-stays-unknown.
+     */
+    private suspend fun updateSurveyMeta(surveyUid: String, o: org.json.JSONObject) {
+        val existing = SyncDb.rowsByUid(db, "survey", listOf(surveyUid))[surveyUid] ?: return
+        val patch = HashMap<String, Any?>(existing)
+        for ((col, key) in listOf(
+            "area" to "area", "assessment" to "assessment",
+            "tenure" to "tenure", "land_use" to "landUse", "as_of" to "asOf",
+        )) {
+            o.optString(key).takeIf { it.isNotBlank() }?.let { patch[col] = it }
+        }
+        patch.remove("content_hash"); patch.remove("updated_at")
+        SyncDb.merge(db, "survey", listOf(SyncDb.stamp(db, "survey", patch, origin = "app")))
+    }
+
+    /** The one `record_set` writer every filer function below goes through. */
+    private fun mergeRecordSet(surveyUid: String, type: RecordType, docCount: Int, blobSha: String?) {
         SyncDb.merge(
             db, "record_set",
             listOf(
                 SyncDb.stamp(
                     db, "record_set",
                     mapOf(
-                        "uid" to Identity.recordSetUid(surveyUid, recordType.name),
+                        "uid" to Identity.recordSetUid(surveyUid, type.name),
                         "survey_uid" to surveyUid,
-                        "record_type" to recordType.name,
-                        "doc_count" to 1L,
+                        "record_type" to type.name,
+                        "doc_count" to docCount.toLong(),
                         "as_of" to null,
+                        "blob_sha" to blobSha,
                     ),
                     origin = "app",
                 ),
             ),
         )
-
-        // Deeds ride the same type-8 page — no separate fetch (§6, and the memory note).
-        if (recordType == RecordType.INTEGRATED) {
-            runCatching { fileDeeds(surveyUid, survey, property, capture) }
-                .onFailure { android.util.Log.w("LR", "deeds side-save failed: ${it.message}") }
-            runCatching { fileEntries(surveyUid, survey, property, capture) }
-                .onFailure { android.util.Log.w("LR", "entries side-save failed: ${it.message}") }
-        }
-        true
-    }.onFailure { android.util.Log.e("LR", "fileAnyRor failed", it) }.getOrDefault(false)
+    }
 
     private suspend fun fileDeeds(
         surveyUid: String,
-        survey: SurveyEntity,
-        property: PropertyEntity,
+        survey: SurveyRow,
+        place: PlaceRow,
         capture: AnyRorDriver.Capture,
+        pageBlobSha: String,
     ) {
         val deeds = DeedsStore.parse(capture.deedRowsJson)
         // Try the scanned files too. The GARVI server usually answers "Document Record Not
@@ -150,10 +179,16 @@ class FetchFiler(
         } else emptyMap()
 
         DeedsStore.save(
-            context, property.district, property.taluka, property.village, survey.surveyNo, deeds, scans,
+            context,
+            place.englishName(context, PlaceRow.Level.DISTRICT),
+            place.englishName(context, PlaceRow.Level.TALUKA),
+            place.englishName(context, PlaceRow.Level.VILLAGE),
+            survey.surveyNo, deeds, scans,
         )
         // 0 records "checked, none found" rather than "not fetched", so the card reads "No deeds".
-        repo.saveFetchedRecord(survey.id, RecordType.DEEDS, docCount = deeds.size, pdfPath = null)
+        // blob_sha is the SAME captured page the deed rows were parsed from when there is one —
+        // there is no separate deeds document; null when nothing was found on the page.
+        mergeRecordSet(surveyUid, RecordType.DEEDS, docCount = deeds.size, blobSha = if (deeds.isNotEmpty()) pageBlobSha else null)
 
         val placeId = surveyUid.substringBeforeLast('/')
         val rows = deeds.mapNotNull { d ->
@@ -195,8 +230,8 @@ class FetchFiler(
      */
     private suspend fun fileEntries(
         surveyUid: String,
-        survey: SurveyEntity,
-        property: PropertyEntity,
+        survey: SurveyRow,
+        place: PlaceRow,
         capture: AnyRorDriver.Capture,
     ) {
         val entries = capture.entries
@@ -205,7 +240,11 @@ class FetchFiler(
         // entries slot), so they get no record row of their own; they live in EntriesStore and
         // the synced `entry` table, and the survey's Entries screen reads them.
         com.landrecords.app.data.storage.EntriesStore.save(
-            context, property.district, property.taluka, property.village, survey.surveyNo, entries,
+            context,
+            place.englishName(context, PlaceRow.Level.DISTRICT),
+            place.englishName(context, PlaceRow.Level.TALUKA),
+            place.englishName(context, PlaceRow.Level.VILLAGE),
+            survey.surveyNo, entries,
         )
 
         val rows = entries.mapNotNull { e ->
@@ -232,23 +271,25 @@ class FetchFiler(
      */
     suspend fun fileVf712(
         surveyUid: String,
-        survey: SurveyEntity,
-        property: PropertyEntity,
+        survey: SurveyRow,
+        place: PlaceRow,
         scans: List<com.landrecords.app.data.storage.VfScansStore.ScanCapture>,
         rawHtml: String,
     ): Boolean = runCatching {
         com.landrecords.app.data.storage.VfScansStore.save(
-            context, property.district, property.taluka, property.village, survey.surveyNo, scans,
+            context,
+            place.englishName(context, PlaceRow.Level.DISTRICT),
+            place.englishName(context, PlaceRow.Level.TALUKA),
+            place.englishName(context, PlaceRow.Level.VILLAGE),
+            survey.surveyNo, scans,
         )
         val merged = com.landrecords.app.web.PdfMerge.merge(scans.mapNotNull { it.pdf }, context.cacheDir)
         if (merged != null && merged.isNotEmpty()) {
-            val filed = writer.writeRecord(
-                district = property.district, taluka = property.taluka, village = property.village,
+            writer.writeRecord(
+                district = place.englishName(context, PlaceRow.Level.DISTRICT),
+                taluka = place.englishName(context, PlaceRow.Level.TALUKA),
+                village = place.englishName(context, PlaceRow.Level.VILLAGE),
                 surveyNo = survey.surveyNo, type = RecordType.VF712, pdfBytes = merged, rawHtml = rawHtml,
-            )
-            repo.saveFetchedRecord(
-                survey.id, RecordType.VF712, docCount = scans.size,
-                pdfPath = filed.pdfPath, sourcePath = filed.sourcePath,
             )
         }
 
@@ -263,50 +304,40 @@ class FetchFiler(
         }
         if (rows.isNotEmpty()) SyncDb.merge(db, "vf_scan", rows.map { SyncDb.stamp(db, "vf_scan", it, "app") })
 
-        SyncDb.merge(
-            db, "record_set",
-            listOf(
-                SyncDb.stamp(
-                    db, "record_set",
-                    mapOf(
-                        "uid" to Identity.recordSetUid(surveyUid, RecordType.VF712.name),
-                        "survey_uid" to surveyUid, "record_type" to RecordType.VF712.name,
-                        "doc_count" to scans.size.toLong(), "as_of" to null,
-                    ),
-                    origin = "app",
-                ),
-            ),
-        )
+        // The VF-7/12 document itself hangs off each vf_scan row's own blob_sha, not this row's.
+        mergeRecordSet(surveyUid, RecordType.VF712, docCount = scans.size, blobSha = null)
 
         // Record the scanned old surveys as curation candidates (VF-7/12 review #3), so they show
         // survey-no-wise on the old-survey screen. Never overrules a rejection (fromScraper).
-        Vf712Curation.proposeCandidates(context, survey, property, scans.map { it.oldSurvey })
+        Vf712Curation.proposeCandidates(context, surveyUid, scans.map { it.oldSurvey })
         true
     }.onFailure { android.util.Log.e("LR", "fileVf712 failed", it) }.getOrDefault(false)
 
     /** File an iRCMS capture: the per-case PDFs, the manifest, and the synced case rows. */
     suspend fun fileIrcms(
         surveyUid: String,
-        survey: SurveyEntity,
-        property: PropertyEntity,
+        survey: SurveyRow,
+        place: PlaceRow,
         captures: List<CasesStore.CaseCapture>,
     ): Boolean = runCatching {
         CasesStore.save(
-            context, property.district, property.taluka, property.village, survey.surveyNo, captures,
+            context,
+            place.englishName(context, PlaceRow.Level.DISTRICT),
+            place.englishName(context, PlaceRow.Level.TALUKA),
+            place.englishName(context, PlaceRow.Level.VILLAGE),
+            survey.surveyNo, captures,
         )
 
         val merged = com.landrecords.app.web.PdfMerge.merge(
             captures.flatMap { listOfNotNull(it.detailPdf, it.orderPdf) }, context.cacheDir,
         )
         if (merged != null && merged.isNotEmpty()) {
-            val filed = writer.writeRecord(
-                district = property.district, taluka = property.taluka, village = property.village,
+            writer.writeRecord(
+                district = place.englishName(context, PlaceRow.Level.DISTRICT),
+                taluka = place.englishName(context, PlaceRow.Level.TALUKA),
+                village = place.englishName(context, PlaceRow.Level.VILLAGE),
                 surveyNo = survey.surveyNo, type = RecordType.IRCMS,
                 pdfBytes = merged, rawHtml = "",
-            )
-            repo.saveFetchedRecord(
-                survey.id, RecordType.IRCMS, docCount = captures.size,
-                pdfPath = filed.pdfPath, sourcePath = filed.sourcePath,
             )
         }
 
@@ -325,46 +356,22 @@ class FetchFiler(
         }
         if (rows.isNotEmpty()) SyncDb.merge(db, "ircms_case", rows.map { SyncDb.stamp(db, "ircms_case", it, "app") })
 
-        SyncDb.merge(
-            db, "record_set",
-            listOf(
-                SyncDb.stamp(
-                    db, "record_set",
-                    mapOf(
-                        "uid" to Identity.recordSetUid(surveyUid, RecordType.IRCMS.name),
-                        "survey_uid" to surveyUid, "record_type" to RecordType.IRCMS.name,
-                        "doc_count" to captures.size.toLong(), "as_of" to null,
-                    ),
-                    origin = "app",
-                ),
-            ),
-        )
+        // The iRCMS document(s) hang off ircms_order.blob_sha, not this row's.
+        mergeRecordSet(surveyUid, RecordType.IRCMS, docCount = captures.size, blobSha = null)
         true
     }.onFailure { android.util.Log.e("LR", "fileIrcms failed", it) }.getOrDefault(false)
 
     /** Record "checked, and there is nothing" so the card reads correctly and we don't re-queue. */
-    suspend fun markEmpty(surveyUid: String, survey: SurveyEntity, type: RecordType) {
+    suspend fun markEmpty(surveyUid: String, type: RecordType) {
         // Never let a "checked, nothing there" result erase a record we already hold: a transient
         // empty/NOTFOUND from the site must not downgrade a held record to "Not available", and must
         // not propagate doc_count=0 over the sync layer either. If we already have docs, keep them.
-        if (repo.heldDocCount(survey.id, type) > 0) {
+        // `survey.id` no longer exists post-cutover, so the guard reads the synced record_set
+        // directly — the same completeness signal the UI and the gap sweep read.
+        if ((repo.recordSetFor(surveyUid, type)?.docCount ?: 0) > 0) {
             android.util.Log.i("LR", "markEmpty skipped: ${type.name} already held for $surveyUid")
             return
         }
-        repo.saveFetchedRecord(survey.id, type, docCount = 0, pdfPath = null, sourcePath = null)
-        SyncDb.merge(
-            db, "record_set",
-            listOf(
-                SyncDb.stamp(
-                    db, "record_set",
-                    mapOf(
-                        "uid" to Identity.recordSetUid(surveyUid, type.name),
-                        "survey_uid" to surveyUid, "record_type" to type.name,
-                        "doc_count" to 0L, "as_of" to null,
-                    ),
-                    origin = "app",
-                ),
-            ),
-        )
+        mergeRecordSet(surveyUid, type, docCount = 0, blobSha = null)
     }
 }

@@ -27,7 +27,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,7 +49,6 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.landrecords.app.R
 import com.landrecords.app.data.maps.VillageMaps
-import com.landrecords.app.data.model.RecordType
 import com.landrecords.app.ui.components.BlueprintHeader
 import com.landrecords.app.ui.components.DashedButton
 import com.landrecords.app.ui.components.LanguagePill
@@ -74,19 +72,16 @@ import com.landrecords.app.ui.theme.join
 
 @Composable
 fun LibraryScreen(
-    onOpenSurvey: (Long) -> Unit,
-    onFetch: (Long, RecordType) -> Unit,
-    onBatchIrcms: (Long, Boolean) -> Unit,
+    onOpenSurvey: (String) -> Unit,
     onAddProperty: () -> Unit,
     onSettings: () -> Unit,
     onMarked: () -> Unit,
     onMaps: () -> Unit,
-    onFetchStatus: () -> Unit,
 ) {
     val app = landApp()
     val appState = app.appState
     val vm: LibraryViewModel = viewModel(
-        factory = viewModelFactory { initializer { LibraryViewModel(app.repository) } },
+        factory = viewModelFactory { initializer { LibraryViewModel(app.repository, app) } },
     )
     val state by vm.uiState.collectAsStateWithLifecycle()
     val lang = LocalLang.current
@@ -103,12 +98,10 @@ fun LibraryScreen(
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(entry.viewUrl)))
         }
     }
-    // Property whose "All cases · 1 code" tap is awaiting a re-fetch confirmation (cases already exist).
-    var confirmBatchProp by remember { mutableStateOf<Long?>(null) }
     // Village (id → display name) whose long-press is awaiting a delete confirmation.
-    var confirmDeleteProp by remember { mutableStateOf<Pair<Long, String>?>(null) }
-    // Survey (id → survey number) whose long-press is awaiting a delete confirmation.
-    var confirmDeleteSurvey by remember { mutableStateOf<Pair<Long, String>?>(null) }
+    var confirmDeleteProp by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // Survey (uid → survey number) whose long-press is awaiting a delete confirmation.
+    var confirmDeleteSurvey by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val subline = when (lang) {
         Lang.GU -> "${state.totalCount.numerals(Lang.GU)} સર્વે"
@@ -124,10 +117,7 @@ fun LibraryScreen(
                         Text(Lr(R.string.library_title_gu, R.string.library_title_en), style = LandType.screenTitle, color = Land.colors.ink)
                         Text(subline, style = LandType.label, color = Land.colors.ink3)
                     }
-                    // Language moved into Settings; Fetch status lives here in the top bar so
-                    // background-fetch progress is one tap away from the library.
-                    SquareIconButton(Icons.Outlined.Sync, onFetchStatus, contentDescription = "Fetch status")
-                    Spacer(Modifier.width(8.dp))
+                    // Language moved into Settings.
                     SquareIconButton(Icons.AutoMirrored.Outlined.Label, onMarked, contentDescription = "Marked records")
                     Spacer(Modifier.width(8.dp))
                     SquareIconButton(Icons.Outlined.Map, onMaps, contentDescription = "Maps")
@@ -151,27 +141,11 @@ fun LibraryScreen(
             item { PathBreadcrumb(state.breadcrumb) }
             if (!state.searching) {
                 item {
-                    val selProp = state.villages.firstOrNull { it.selected }?.propertyId
-                    // The batch stays available even once everything's fetched — because a
-                    // checked-empty survey (0 cases) is indistinguishable from a never-checked one,
-                    // we can't reliably show "all fetched". So keep the button, but if any survey
-                    // has already been checked, a tap is a RE-fetch → confirm first (it re-runs ALL
-                    // surveys and overwrites; a plain run only fetches surveys never checked).
-                    val anyChecked = state.surveys.any { it.counts.containsKey(RecordType.IRCMS) }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        DashedButton(
-                            text = Lr(R.string.add_property_gu, R.string.add_property_en),
-                            onClick = onAddProperty,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (selProp != null && state.surveys.isNotEmpty()) {
-                            DashedButton(
-                                text = lang.join("બધા કેસ · ૧ કોડ", "All cases · 1 code"),
-                                onClick = { if (anyChecked) confirmBatchProp = selProp else onBatchIrcms(selProp, false) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
+                    DashedButton(
+                        text = Lr(R.string.add_property_gu, R.string.add_property_en),
+                        onClick = onAddProperty,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
             if (!state.searching) {
@@ -183,7 +157,7 @@ fun LibraryScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(state.villages, key = { it.propertyId }) { v ->
+                        items(state.villages, key = { it.placeId }) { v ->
                             val mapEntry = if (mapsReady) {
                                 remember(v.district, v.taluka, v.village, mapsReady) {
                                     VillageMaps.find(v.district, v.taluka, v.village)
@@ -191,8 +165,8 @@ fun LibraryScreen(
                             } else null
                             VillageCard(
                                 name = v.name, helper = v.helper, selected = v.selected,
-                                onClick = { vm.selectVillage(v.propertyId) },
-                                onLongClick = { confirmDeleteProp = v.propertyId to v.name },
+                                onClick = { vm.selectVillage(v.placeId) },
+                                onLongClick = { confirmDeleteProp = v.placeId to v.name },
                                 onOpenMap = mapEntry?.let { entry -> { openVillageMap(entry) } },
                                 modifier = Modifier.width(150.dp),
                             )
@@ -207,51 +181,21 @@ fun LibraryScreen(
                     Text(state.surveys.size.numerals(lang), style = LandType.label, color = Land.colors.ink3)
                 }
             }
-            items(state.surveys, key = { it.survey.id }) { card ->
-                val queued = card.survey.propertyId in state.queuedProperties
+            items(state.surveys, key = { it.survey.uid }) { card ->
+                val queued = card.survey.placeId in state.queuedProperties
                 ParcelTile(
                     surveyNo = card.survey.surveyNo,
-                    areaGu = card.survey.area,
-                    areaLatin = areaLatinHelper(card.survey.area),
-                    tenure = card.survey.tenure,
+                    areaGu = card.survey.area.orEmpty(),
+                    areaLatin = areaLatinHelper(card.survey.area.orEmpty()),
+                    tenure = card.survey.tenure.orEmpty(),
                     counts = card.counts,
                     queued = queued,
-                    onClick = {
-                        if (queued) onFetch(card.survey.id, RecordType.INTEGRATED)
-                        else onOpenSurvey(card.survey.id)
-                    },
-                    onLongClick = { confirmDeleteSurvey = card.survey.id to card.survey.surveyNo },
+                    onClick = { onOpenSurvey(card.survey.uid) },
+                    onLongClick = { confirmDeleteSurvey = card.survey.uid to card.survey.surveyNo },
                 )
             }
             item { Spacer(Modifier.height(2.dp)) }
         }
-    }
-
-    confirmBatchProp?.let { pid ->
-        AlertDialog(
-            onDismissRequest = { confirmBatchProp = null },
-            title = { Text(lang.join("બધા કેસ ફરી લાવવા?", "Re-fetch all cases?"), style = LandType.bodyStrong, color = Land.colors.ink) },
-            text = {
-                Text(
-                    lang.join(
-                        "આ ગામના દરેક સર્વે માટે iRCMS કેસ ફરીથી ડાઉનલોડ થશે અને હાલ સાચવેલા બદલાઈ જશે.",
-                        "This re-downloads iRCMS cases for every survey in this village and replaces what's saved.",
-                    ),
-                    style = LandType.body, color = Land.colors.ink2,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { confirmBatchProp = null; onBatchIrcms(pid, true) }) {
-                    Text(lang.join("ફરી લાવો", "Re-fetch"), color = Land.colors.accent)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmBatchProp = null }) {
-                    Text(lang.join("રદ કરો", "Cancel"), color = Land.colors.ink3)
-                }
-            },
-            containerColor = Land.colors.surface,
-        )
     }
 
     confirmDeleteProp?.let { (pid, vname) ->

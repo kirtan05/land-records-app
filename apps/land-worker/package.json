@@ -1,0 +1,32 @@
+{
+  "name": "land-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "wrangler types && tsc --noEmit",
+    "types": "wrangler types",
+    "migrate:local": "wrangler d1 migrations apply land-records --local",
+    "migrate:remote": "wrangler d1 migrations apply land-records --remote",
+    "backup": "wrangler d1 export land-records --remote --output=land-$(date +%F).sql"
+  },
+  "dependencies": {
+    "aws4fetch": "^1.0.20"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.18.8",
+    "@types/node": "^26.1.1",
+    "typescript": "^5",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.114.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.1": true,
+    "workerd@1.20260722.1": true,
+    "workerd@1.20260820.1": true
+  }
+}

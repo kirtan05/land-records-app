@@ -191,17 +191,17 @@ class FetchService : Service() {
     private suspend fun applyAnyRor(
         item: FetchQueue.Item,
         type: RecordType,
-        survey: com.landrecords.app.data.db.SurveyEntity,
-        property: com.landrecords.app.data.db.PropertyEntity,
+        survey: com.landrecords.app.data.SurveyRow,
+        place: com.landrecords.app.data.PlaceRow,
         r: AnyRorDriver.Result,
     ): Outcome = when (r) {
         is AnyRorDriver.Result.Ok ->
-            if (filer.fileAnyRor(item.surveyUid, type, survey, property, r.capture)) Outcome.OK
+            if (filer.fileAnyRor(item.surveyUid, type, survey, place, r.capture)) Outcome.OK
             else throw IllegalStateException("could not file the ${type.name} record")
         is AnyRorDriver.Result.Vf712Ok ->
-            if (filer.fileVf712(item.surveyUid, survey, property, r.scans, r.rawHtml)) Outcome.OK
+            if (filer.fileVf712(item.surveyUid, survey, place, r.scans, r.rawHtml)) Outcome.OK
             else throw IllegalStateException("could not file the VF-7/12 scans")
-        is AnyRorDriver.Result.Empty -> { filer.markEmpty(item.surveyUid, survey, type); Outcome.EMPTY }
+        is AnyRorDriver.Result.Empty -> { filer.markEmpty(item.surveyUid, type); Outcome.EMPTY }
         is AnyRorDriver.Result.Blocked -> { android.util.Log.w("LR", "FetchService: blocked — ${r.detail}"); Outcome.BLOCKED }
         is AnyRorDriver.Result.Failed -> throw IllegalStateException(r.detail)
     }
@@ -215,10 +215,10 @@ class FetchService : Service() {
     private suspend fun markSibling(
         sibling: FetchQueue.Item,
         r: AnyRorDriver.Result,
-        survey: com.landrecords.app.data.db.SurveyEntity,
-        property: com.landrecords.app.data.db.PropertyEntity,
+        survey: com.landrecords.app.data.SurveyRow,
+        place: com.landrecords.app.data.PlaceRow,
     ) {
-        val outcome = runCatching { applyAnyRor(sibling, RecordType.VF712, survey, property, r) }
+        val outcome = runCatching { applyAnyRor(sibling, RecordType.VF712, survey, place, r) }
         when {
             outcome.getOrNull() == Outcome.BLOCKED ->
                 FetchQueue.markFailed(this, sibling, "blocked — backing off", anyrorPacer.penaltyMs())
@@ -237,15 +237,21 @@ class FetchService : Service() {
      * by the INTEGRATED pass, and skipped here.
      */
     private suspend fun runOne(item: FetchQueue.Item): Outcome {
-        val resolved = filer.resolve(item.surveyUid)
-        if (resolved == null) {
+        val survey = filer.resolve(item.surveyUid)
+        if (survey == null) {
             // The survey was deleted after being queued. Not an error — drop the item.
             android.util.Log.i("LR", "FetchService: ${item.surveyUid} no longer exists — dropping")
             return Outcome.EMPTY
         }
-        val (survey, property) = resolved
+        val place = filer.place(item.surveyUid)
+        if (place == null) {
+            // A survey with no place parent is a sync-completeness bug, not a fetchable state —
+            // there is nowhere to derive folder names from. Drop rather than crash.
+            android.util.Log.w("LR", "FetchService: ${item.surveyUid} has no place row — dropping")
+            return Outcome.EMPTY
+        }
         // DB review B1: guarantee the place + survey parent sync rows exist before any child.
-        filer.ensureParents(survey, property)
+        filer.ensureParents(item.surveyUid)
 
         return when (item.recordType) {
             "DEEDS", "ENTRIES" -> {
@@ -256,10 +262,12 @@ class FetchService : Service() {
             "INTEGRATED", "VF712" -> {
                 val type = if (item.recordType == "VF712") RecordType.VF712 else RecordType.INTEGRATED
                 val driver = AnyRorDriver(applicationContext, anyrorPacer)
-                // The cascade matches on the GUJARATI names — that is what the site lists.
-                val districtGu = property.districtGu.ifBlank { property.district }
-                val talukaGu = property.talukaGu.ifBlank { property.taluka }
-                val villageGu = property.villageGu.ifBlank { property.village }
+                // The cascade matches on the GUJARATI names — that is what the site lists. This is
+                // the OPPOSITE preference from the folder name (PlaceRow.englishName): prefer gu,
+                // fall back to en only when the corpus genuinely has no Gujarati name on file.
+                val districtGu = place.districtGu?.takeIf { it.isNotBlank() } ?: place.districtEn.orEmpty()
+                val talukaGu = place.talukaGu?.takeIf { it.isNotBlank() } ?: place.talukaEn.orEmpty()
+                val villageGu = place.villageGu?.takeIf { it.isNotBlank() } ?: place.villageEn.orEmpty()
 
                 // INTEGRATED pulls its VF-7/12 sibling into ONE session (one WebView + one captcha
                 // model + one warm session + a shared geo cascade). INTEGRATED is always drained
@@ -270,30 +278,34 @@ class FetchService : Service() {
                 if (sibling != null) {
                     val both = driver.fetchBoth(districtGu, talukaGu, villageGu, survey.surveyNo, item.surveyUid)
                     // drainAll marks only the primary row, so file + mark the sibling here…
-                    markSibling(sibling, both.vf712, survey, property)
+                    markSibling(sibling, both.vf712, survey, place)
                     // …and hand the INTEGRATED half back as this item's outcome.
-                    applyAnyRor(item, RecordType.INTEGRATED, survey, property, both.integrated)
+                    applyAnyRor(item, RecordType.INTEGRATED, survey, place, both.integrated)
                 } else {
                     val r = driver.fetch(
                         recordType = type,
                         districtGu = districtGu, talukaGu = talukaGu, villageGu = villageGu,
                         surveyNo = survey.surveyNo, surveyUid = item.surveyUid,
                     )
-                    applyAnyRor(item, type, survey, property, r)
+                    applyAnyRor(item, type, survey, place, r)
                 }
             }
 
             "IRCMS" -> {
+                // iRCMS's own dropdowns are English — correction #9: PlaceRow.englishName is the
+                // ONE answer, never a raw field, so this and the folder writer never disagree.
                 when (val r = IrcmsDriver(applicationContext, ircmsPacer).fetch(
-                    district = property.district, taluka = property.taluka,
-                    village = property.village, surveyNo = survey.surveyNo,
+                    district = place.englishName(applicationContext, com.landrecords.app.data.PlaceRow.Level.DISTRICT),
+                    taluka = place.englishName(applicationContext, com.landrecords.app.data.PlaceRow.Level.TALUKA),
+                    village = place.englishName(applicationContext, com.landrecords.app.data.PlaceRow.Level.VILLAGE),
+                    surveyNo = survey.surveyNo,
                 )) {
                     is IrcmsDriver.Result.Ok -> {
-                        if (filer.fileIrcms(item.surveyUid, survey, property, r.captures)) Outcome.OK
+                        if (filer.fileIrcms(item.surveyUid, survey, place, r.captures)) Outcome.OK
                         else throw IllegalStateException("could not file the iRCMS cases")
                     }
                     is IrcmsDriver.Result.Empty -> {
-                        filer.markEmpty(item.surveyUid, survey, RecordType.IRCMS)
+                        filer.markEmpty(item.surveyUid, RecordType.IRCMS)
                         Outcome.EMPTY
                     }
                     is IrcmsDriver.Result.Blocked -> {

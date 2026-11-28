@@ -110,6 +110,21 @@ object CasesStore {
     }
 
     /**
+     * Rewrites cases.json from [entries] alone, touching no per-case PDF. `save(...)` always
+     * pairs a fresh capture with its manifest line; a restore has the files already projected
+     * from BlobStore and only the manifest to rebuild, so this is `save`'s last two lines lifted
+     * out for a caller that is not pretending to have just captured anything.
+     */
+    suspend fun writeManifest(
+        context: Context,
+        district: String, taluka: String, village: String, surveyNo: String,
+        entries: List<CaseEntry>,
+    ) = withContext(Dispatchers.IO) {
+        val dir = dir(context, district, taluka, village, surveyNo).apply { mkdirs() }
+        File(dir, MANIFEST).writeText(toJson(entries))
+    }
+
+    /**
      * Reads cases.json for a survey (empty list if nothing has been captured yet), collapsing any
      * duplicate rows by [identity] — this cleans up manifests written before the capture-side dedup,
      * where the same case cross-listed under several survey numbers was stored more than once.

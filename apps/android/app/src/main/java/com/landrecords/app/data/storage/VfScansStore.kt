@@ -88,6 +88,19 @@ object VfScansStore {
         android.util.Log.i("LR", "VfScansStore: wrote ${entries.size} scans -> ${dir.absolutePath}")
     }
 
+    /**
+     * Rewrites vf712.json from [entries] alone, touching no scan PDF — the restore projection's
+     * counterpart to `save`, which is `save`'s last two lines lifted out.
+     */
+    suspend fun writeManifest(
+        context: Context,
+        district: String, taluka: String, village: String, surveyNo: String,
+        entries: List<ScanEntry>,
+    ) = withContext(Dispatchers.IO) {
+        val dir = dir(context, district, taluka, village, surveyNo).apply { mkdirs() }
+        File(dir, MANIFEST).writeText(toJson(entries))
+    }
+
     /** Reads vf712.json for a survey (empty list if nothing has been captured yet). */
     suspend fun read(
         context: Context,

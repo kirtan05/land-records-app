@@ -34,18 +34,49 @@ object SyncDb {
     /** Idempotent — safe to call on every open and from a migration. */
     fun createTables(db: SupportSQLiteDatabase) {
         for (t in SyncSchema.SYNC_TABLES) {
-            val defs = allCols(t).joinToString(", ") { c ->
+            val cols = allCols(t)
+            val defs = cols.joinToString(", ") { c ->
                 if (c == "uid") "uid TEXT PRIMARY KEY" else "$c ${colType(c)}"
             }
             db.execSQL("CREATE TABLE IF NOT EXISTS $t ($defs)")
+            // CREATE TABLE IF NOT EXISTS cannot widen a table that already exists, so a column
+            // added to SyncSchema would be invisible on every database created before it and every
+            // write would fail with "no such column". A phone cannot be told to start over, so the
+            // missing columns are added here. Mirrors packages/core/sync-db.mjs createTables.
+            // SQLite's ADD COLUMN appends, so column order on disk may differ from SyncSchema's;
+            // nothing may depend on disk order (the content hash uses syncedCols(), which is
+            // explicitly ordered).
+            val have = HashSet<String>()
+            db.query("PRAGMA table_info($t)").use { c ->
+                val i = c.getColumnIndex("name")
+                while (c.moveToNext()) have.add(c.getString(i))
+            }
+            for (c in cols) if (c !in have) db.execSQL("ALTER TABLE $t ADD COLUMN $c ${colType(c)}")
             // Every table is swept by updated_at during an incremental export.
             db.execSQL("CREATE INDEX IF NOT EXISTS ${t}_updated ON $t(updated_at)")
         }
+        // Join keys the UI reads on (LandQueries). Not schema content — they change no
+        // content_hash — but without them every library render is a full table scan. Mirrored
+        // in packages/core/sync-db.mjs; the two createTables must stay identical.
+        db.execSQL("CREATE INDEX IF NOT EXISTS place_name_place ON place_name(place_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS survey_place ON survey(place_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS record_set_survey ON record_set(survey_uid)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS vf_scan_survey ON vf_scan(survey_uid)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS entry_survey ON entry(survey_uid)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS ircms_case_survey ON ircms_case(survey_uid)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS deed_link_survey ON deed_link(survey_uid)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS mark_target ON mark(target_uid)")
     }
 
     // ---- reads -----------------------------------------------------------
 
-    private fun readRows(db: SupportSQLiteDatabase, sql: String, args: Array<Any?> = emptyArray()): List<Map<String, Any?>> {
+    /**
+     * Walks a `Cursor` and normalises it: `FIELD_TYPE_INTEGER` -> `Long`, everything else ->
+     * `String`, SQL `NULL` -> Kotlin `null`. `internal` rather than `private`: [query] is the
+     * only sanctioned way outside this file to run one, so a caller cannot hand raw SQL to this
+     * walk and skip that entry point by accident.
+     */
+    internal fun readRows(db: SupportSQLiteDatabase, sql: String, args: Array<Any?> = emptyArray()): List<Map<String, Any?>> {
         val out = ArrayList<Map<String, Any?>>()
         db.query(sql, args).use { c ->
             while (c.moveToNext()) {
@@ -79,6 +110,23 @@ object SyncDb {
     fun allRows(db: SupportSQLiteDatabase, table: String, sinceUpdatedAt: Long = 0): List<Map<String, Any?>> =
         readRows(db, "SELECT * FROM $table WHERE updated_at > ? ORDER BY uid", arrayOf<Any?>(sinceUpdatedAt))
 
+    /**
+     * Run one read against the synced tables and get normalised rows back.
+     *
+     * The ONE reader. SQLite is dynamically typed and the Cursor API makes you ask; getting that
+     * wrong is not a crash, it is a `doc_count` that arrives as the string "3" and folds into a
+     * card as 0. [readRows] already encodes the answer (INTEGER->Long, everything else->String,
+     * NULL->null) and every mapper in LandQueries is written against it, so this exposes that one
+     * implementation rather than starting a second.
+     *
+     * Callers pass whole SQL because these are hand-written joins over a schema Room no longer
+     * describes; the SQL itself lives in LandQueries as named constants so it can be asserted on
+     * in a JVM test (LandQueriesTest.everyQueryFiltersTombstones), which is the only tier that
+     * can check it at all.
+     */
+    fun query(db: SupportSQLiteDatabase, sql: String, vararg args: Any?): List<Map<String, Any?>> =
+        readRows(db, sql, arrayOf(*args))
+
     fun maxUpdatedAt(db: SupportSQLiteDatabase): Long {
         var m = 0L
         for (t in SyncSchema.SYNC_TABLES) {
@@ -108,6 +156,9 @@ object SyncDb {
             }
             db.insert(table, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE, cv)
         }
+        // Inside a transaction the rows are not visible to a reader yet, so ticking there would
+        // publish uncommitted state. importBundle ticks once after it commits instead.
+        if (!db.inTransaction()) DbSignal.tick()
         return rows.size
     }
 
@@ -196,6 +247,7 @@ object SyncDb {
         } finally {
             db.endTransaction()
         }
+        DbSignal.tick()
         return totals
     }
 

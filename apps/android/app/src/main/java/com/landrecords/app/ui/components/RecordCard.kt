@@ -46,9 +46,12 @@ fun RecordCard(
     /** Current export colour id (see MarkColor), null = unmarked. Only shown on held records. */
     mark: String? = null,
     onSetMark: (String?) -> Unit = {},
-    onView: () -> Unit,
-    onRegenerate: () -> Unit,
-    onShare: () -> Unit,
+    /** Null hides the pill — no derived file on this device yet (see SurveyDetailScreen). */
+    onView: (() -> Unit)? = null,
+    /** Null hides the pill — RegenerateScreen has no survey_uid caller yet. */
+    onRegenerate: (() -> Unit)? = null,
+    /** Null hides the pill — no derived file on this device yet (see SurveyDetailScreen). */
+    onShare: (() -> Unit)? = null,
     onGet: () -> Unit,
     /** iRCMS only: opens the per-case Cases view. Shown as a pill when held (docCount>0). */
     onCases: (() -> Unit)? = null,
@@ -128,7 +131,9 @@ fun RecordCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PillButton(Lr(R.string.action_view_gu, R.string.action_view_en), onView, filled = true)
+                if (onView != null) {
+                    PillButton(Lr(R.string.action_view_gu, R.string.action_view_en), onView, filled = true)
+                }
                 if (type == RecordType.INTEGRATED && onEntries != null) {
                     PillButton(lang.join("નોંધ", "Entries"), onEntries)
                 }
@@ -151,8 +156,12 @@ fun RecordCard(
                 if (type == RecordType.VF712 && onScans != null) {
                     PillButton(lang.join("સ્કેન", "Scans"), onScans)
                 }
-                PillButton(Lr(R.string.action_regenerate_gu, R.string.action_regenerate_en), onRegenerate)
-                PillButton(Lr(R.string.action_share_gu, R.string.action_share_en), onShare)
+                if (onRegenerate != null) {
+                    PillButton(Lr(R.string.action_regenerate_gu, R.string.action_regenerate_en), onRegenerate)
+                }
+                if (onShare != null) {
+                    PillButton(Lr(R.string.action_share_gu, R.string.action_share_en), onShare)
+                }
                 // Re-fetch stays available on a HELD record so a merged-only seed row (e.g.
                 // Sundalpura iRCMS with no per-case detail) can be refreshed. onGet -> onFetch ->
                 // the fetch pipeline, which overwrites the record (PDF, cases.json/vf712.json, Room).

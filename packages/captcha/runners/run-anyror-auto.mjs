@@ -23,13 +23,13 @@ const ROOT = REPO;
 const OUT = join(ROOT, 'output');
 const URL = 'https://anyror.gujarat.gov.in/LandRecordRural.aspx/1000';
 const LAND = '8';                                        // Integrated Survey Details
-// Defaults are Anand / Umreth / Bharoda. --village takes a code ('029') or Gujarati text ('ભાલેજ').
-const DIST = '15', TAL = '03';
+// Defaults are Anand / Umreth / Bharoda (--district=15 --taluka=03). --village takes a code ('029') or Gujarati text ('ભાલેજ').
 const MAX_CAPTCHA_TRIES = 3;
 const LOG = join(ROOT, 'packages/captcha/runs/anyror-auto-log.json');
 
 const arg = (k, d) => { const v = process.argv.find((a) => a.startsWith(`--${k}=`)); return v ? v.split('=')[1] : d; };
 const DRY = process.argv.includes('--dry');
+const DIST = arg('district', '15'), TAL = arg('taluka', '03');   // AnyRoR codes, same as iRCMS
 const VILLAGE = arg('village', '029');            // code, or Gujarati village name
 const TAG = arg('tag', '');                       // output subfolder prefix (e.g. Bhalej)
 const N = +arg('n', 5);
@@ -47,7 +47,7 @@ console.log(`targets (${targets.length}): ${targets.join(', ')}${DRY ? '   [DRY 
 
 // ---- captcha solver: one long-lived python process, ~0.6 ms per solve ----
 const py = spawn(join(ROOT, 'packages/captcha/.venv/bin/python'),
-  [join(ROOT, 'packages/captcha/pipeline/4-infer.py'), '--serve'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  [join(ROOT, 'packages/captcha/pipeline/infer.py'), '--serve'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const pyLines = createInterface({ input: py.stdout });
 const pending = [];
 pyLines.on('line', (l) => pending.shift()?.(l));

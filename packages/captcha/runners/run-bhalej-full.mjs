@@ -33,7 +33,7 @@ const log = (...a) => console.log(...a);
 
 // ---- CNN captcha solver (one long-lived process) ----
 const py = spawn(join(ROOT, 'packages/captcha/.venv/bin/python'),
-  [join(ROOT, 'packages/captcha/pipeline/4-infer.py'), '--serve'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  [join(ROOT, 'packages/captcha/pipeline/infer.py'), '--serve'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const pyLines = createInterface({ input: py.stdout });
 const pending = [];
 pyLines.on('line', (l) => pending.shift()?.(l));

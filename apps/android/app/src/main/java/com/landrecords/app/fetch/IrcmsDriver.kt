@@ -2,7 +2,6 @@ package com.landrecords.app.fetch
 
 import android.content.Context
 import com.landrecords.app.data.storage.CasesStore
-import com.landrecords.app.ui.fetch.parseCaseList
 import com.landrecords.app.web.Ircms
 import com.landrecords.app.web.IrcmsInjection
 import com.landrecords.app.web.OrderDownloader
@@ -75,7 +74,7 @@ class IrcmsDriver(
             val diagAtSolve = WebViewCapture.eval(host.webView, IrcmsInjection.captchaParseDiagJs())
             android.util.Log.i("LR", "IrcmsDriver captcha solve code='$code' diag=$diagAtSolve")
 
-            if (code.length != 6) return Result.Failed("iRCMS captcha unreadable — needs the human spotlight")
+            if (code.length != 6) return Result.Failed("iRCMS captcha unreadable — staying PENDING for retry")
 
             // ---- search ------------------------------------------------------------------
             WebViewCapture.eval(host.webView, IrcmsInjection.searchSurveyDirectJs(surveyNo))

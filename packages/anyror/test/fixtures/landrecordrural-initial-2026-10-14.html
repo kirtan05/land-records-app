@@ -1,0 +1,436 @@
+<!-- AnyRoR LandRecordRural.aspx as served 2026-10-14, initial state. ViewState, event validation and captcha bytes removed. -->
+
+
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>
+	-: Any RoR @ Anywhere :- 12
+</title>
+
+    <noscript>
+        <div style="font-size: 25px; top: 0px; left: 0px; color: White; width: 950px; position: absolute;
+            background-color: #000000; opacity: 0.7; vertical-align: middle; padding-top: 300px;
+            text-align: center; z-index: 1005;">
+            Javascript is disabled.<br />
+            Please Enable browser javascript first and then hit F5.
+        </div>
+    </noscript>
+
+    <script src="js/jquery-1.8.3.min.js">
+    </script>
+    <script src="js/Validation.js"></script>
+    <script src="js/bootstrap.min.js">
+    </script>
+
+    <link rel="shortcut icon" href="img/slider-icon/favicon.png" /><link href="css/bootstrap.min.css" rel="stylesheet" /><link href="css/bootstrap-reset.css" rel="stylesheet" /><link href="assets/font-awesome/css/font-awesome.css" rel="stylesheet" /><link href="css/component.css" rel="stylesheet" /><link href="css/style.css" rel="stylesheet" /><link href="css/style-responsive.css" rel="stylesheet" /><link href="css/slick-theme.css" rel="stylesheet" /><link href="css/slick.css" rel="stylesheet" />
+    <style type="text/css">
+        html, body {
+            margin: 0;
+            padding: 0;
+        }
+
+        .slider {
+            width: 80%;
+            margin: 38px auto;
+        }
+
+        .slick-slide {
+            margin: 0px 20px;
+        }
+
+        .slick-prev:before,
+        .slick-next:before {
+            color: black;
+        }
+
+        .slick-slide {
+            transition: all ease-in-out .3s;
+            opacity: .2;
+        }
+
+        .slick-active {
+            opacity: 1.5;
+        }
+
+        #myBtn {
+            display: none;
+            position: fixed;
+            bottom: 20px;
+            right: 30px;
+            z-index: 99;
+            font-size: 18px;
+            border: none;
+            outline: none;
+            background-color: orange;
+            color: white;
+            cursor: pointer;
+            padding: 15px;
+            border-radius: 4px;
+            opacity: 75%;
+            text-decoration: none;
+        }
+
+            #myBtn:hover {
+                background-color: #555;
+            }
+    </style>
+    
+</head>
+
+<body>
+
+    <form method="post" action="./LandRecordRural.aspx" id="form1">
+<input type="hidden" name="ContentPlaceHolder1_ToolkitScriptManager1_HiddenField" id="ContentPlaceHolder1_ToolkitScriptManager1_HiddenField" value="" />
+<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="" />
+
+
+<script src="/ScriptResource.axd?d=yr3TNXeAi3sZvPdztiFUdQ5uDcZ38bJ7mhRKm9OJoZMoncsnYgQ968EI_kSCtEhN3baRXHogALywj-RbdBfVy3iyw55oq4sLkU3E_jd6VfSScyx2PBx53V1hY4WcymqO0&amp;t=ffffffffec54f2d7" type="text/javascript"></script>
+<script src="/LandRecordRural.aspx?_TSM_HiddenField_=ContentPlaceHolder1_ToolkitScriptManager1_HiddenField&amp;_TSM_CombinedScripts_=%3b%3bAjaxControlToolkit%2c+Version%3d3.5.40412.0%2c+Culture%3dneutral%2c+PublicKeyToken%3d28f01b0e84b6d53e%3aen%3a1547e793-5b7e-48fe-8490-03a375b13a33%3a475a4ef5%3aeffe2a26%3a3ac3e789" type="text/javascript"></script>
+<input type="hidden" name="__VIEWSTATEGENERATOR" id="__VIEWSTATEGENERATOR" value="54DE03B8" />
+<input type="hidden" name="__VIEWSTATEENCRYPTED" id="__VIEWSTATEENCRYPTED" value="" />
+<input type="hidden" name="__EVENTVALIDATION" id="__EVENTVALIDATION" value="" />
+
+         <a id="myBtn" onclick="topFunction()" title="Go to Top">Top</a>
+
+        <script>
+            //Get the button
+            var mybutton = document.getElementById("myBtn");
+
+            // When the user scrolls down 20px from the top of the document, show the button
+            window.onscroll = function () { scrollFunction() };
+
+            function scrollFunction() {
+                if (document.body.scrollTop > 20 || document.documentElement.scrollTop > 20) {
+                    mybutton.style.display = "block";
+                } else {
+                    mybutton.style.display = "none";
+                }
+            }
+
+            // When the user clicks on the button, scroll to the top of the document
+            function topFunction() {
+                document.body.scrollTop = 0;
+                document.documentElement.scrollTop = 0;
+            }
+        </script>
+        <div class="Page-Border">
+            <!--header start-->
+            <header class="head-section">
+                <div class="navbar navbar-default navbar-static-top container-fluid Header-Border">
+                    <div style="box-shadow: 0px 0px 20px 0px #b3e6ff;">
+                        <div class="top-area-h">
+                            <div class="container">
+                                <div class="row">
+                                    <div class="col-xs-12 col-sm-12 col-md-12 col-lg-12">
+                                        <span id="lbl_header"> </span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="container">
+                            <div class="navbar-header">
+                                <button class="navbar-toggle" data-target=".navbar-collapse" data-toggle="collapse" type="button">
+                                    <span class="icon-bar"></span>
+                                    <span class="icon-bar"></span>
+                                    <span class="icon-bar"></span>
+                                </button>
+                                <div id="logo">
+                                    <img class="hidden-xs" src="img/slider-icon/logo.png" />
+                                    <img class="hidden-lg hidden-md hidden-sm" src="img/slider-icon/logo2.png" />
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </header>
+            <!--header end-->
+            <!--space for top_header start-->
+            
+            
+
+    
+
+    <!--breadcrumbs start-->
+    <div class="breadcrumbs">
+        <div class="container">
+            <div class="row ">
+                <ol class="breadcrumb">
+                    <li>
+                        <a id="ContentPlaceHolder1_lnkHome" href="javascript:__doPostBack(&#39;ctl00$ContentPlaceHolder1$lnkHome&#39;,&#39;&#39;)">HOME</a></li>
+                    <li class="active">RURAL LAND RECORD</li>
+                </ol>
+            </div>
+        </div>
+    </div>
+    <!--breadcrumbs end-->
+
+    
+    <!--container start-->
+    <div class="container">
+        <div class="row">
+            <div class="col-xs-12 col-sm-12 col-md-12 col-lg-12">
+                <div class="panel panel-primary">
+                    <div class="panel-heading">
+                        <i class="fa fa-files-o pr-10"></i><b>RURAL LAND RECORD (ગ્રામ્ય જમીનનો રેકર્ડ)</b>
+                    </div>
+                    <div class="panel-body Border-Side" style="padding: 5px;">
+                        <div class="bs-example">
+                            <div class="form-horizontal" role="form">
+                                <div class="alert alert-danger" role="alert">
+                                    <b>
+                                        <span class="blink">આધુનિક ખેડૂતની આગવી ઓળખ એટલે યુનિક ફાર્મર આઇડી.
+                                        </span>
+                                        <br />
+                                        <br />
+                                        <span class="blink">જે માટે ફાર્મર રજીસ્ટ્રીમાં રજીસ્ટ્રેશન કરી મેળવો આ૫નું યુનિક ફાર્મર આઇડી!
+                                        </span>
+                                        <br />
+                                        <br />
+                                        <span class="blink">ખાસ ખેડૂત, ખાસ ઓળખ!
+                                        </span>
+                                        <br />
+                                        <br />
+                                        <span class="blink">રજીસ્ટ્રીમાં આ૫ના આધાર નંબર સાથે લીંક થશે આ૫નો ૭/૧૨, જેનાથી મળશે આ૫ની જમીનનાં રેકર્ડમાં થતાં ફેરફારની સુચના માત્ર એક SMS થી!
+                                        </span>
+                                        <br />
+                                        <br />
+                                        <span class="blink">જમીનમાં થતી છેતરપીંડીથી થશે બચાવ, જો ફાર્મર રજીસ્ટ્રીની આધુનિક સુરક્ષાથી થશે જોડાણ!
+                                        </span>
+                                        <br />
+                                        <br />
+                                        <span class="blink">આજે જ કરો રજીસ્ટ્રેશન - <u><a href="https://gjfr.agristack.gov.in" target="_blank">ફાર્મર રજીસ્ટ્રી પોર્ટલ</a></u>&nbsp;&nbsp;કે&nbsp;&nbsp;<u><a href="https://play.google.com/store/apps/details?id=com.agristack.gj.farmerregistry&hl=en_IN" target="_blank">એન્ડ્રોઇડ મોબાઇલ એ૫થી.</a></u>
+                                        </span>
+                                    </b>
+                                </div>
+                                <div class="Div-Border-Side-New">
+                                    <div class="form-group" style="margin: 10px 0px 0px;">
+                                        <div class="alert alert-danger" role="alert">
+                                            <strong>
+                                                <span>** જમીનનો રેકર્ડ જોવા માટે https://anyror.gujarat.gov.in વેબ-સાઇટ સિવાય મહેસૂલ વિભાગ, ગુજરાત રાજ્ય ની અન્ય કોઇ વેબ-સાઇટ કે મોબાઇલ એપ નથી. જેની ખાસ નોંધ લેવી.</span>
+                                                <br />
+                                                <br />
+                                                <span>** The information provided online is updated, and no physical visit is required for this information.<br />
+                                                    For additional information you may visit respective office.</span>
+                                            </strong>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="Div-Border-Side-New">
+                                    <div class="form-group">
+                                        <div class="col-xs-12 col-sm-6 col-md-6 col-lg-6">
+                                            <div class="control-label text-success">
+                                                <strong>Select Any One (કોઇ એક પસંદ કરો)</strong>
+                                            </div>
+                                            <div class="control-label">
+                                                <select name="ctl00$ContentPlaceHolder1$drpLandRecord" id="ContentPlaceHolder1_drpLandRecord" class="form-control">
+	<option selected="selected" value="0">Select (પસંદ કરો)</option>
+	<option value="13">e-CHAVDI (ઈ-ચાવડી) </option>
+	<option value="15">KNOW CLOSED SURVEY NO DETAIL (બીનખેતી હુકમથી બંધ થયેલ સરવે નંબરની વિગતો જાણવા)</option>
+	<option value="11">OLD SCANNED VF-7/12 DETAILS (જૂના સ્કેન કરેલ ગા.ન. ૭/૧૨ ની વિગતો)</option>
+	<option value="6">OLD SCANNED VF-6 ENTRY DETAILS (જૂના સ્કેન કરેલ હક્ક પત્રક ગા.ન. ૬ ની વિગતો)</option>
+	<option value="1">VF-7 SURVEY NO DETAILS (ગા.ન. ૭ ની વિગતો)</option>
+	<option value="2">VF-8A KHATA DETAILS (ગા.ન. ૮અ ની વિગતો)</option>
+	<option value="3">VF-6 ENTRY DETAILS (હક્ક પત્રક ગા.ન. ૬ ની વિગતો)</option>
+	<option value="4">135-D NOTICE FOR MUTATION (હક્ક પત્રક ફેરફાર માટે ૧૩૫-ડી નોટીસ)</option>
+	<option value="5">NEW SURVEY NO FROM OLD FOR PROMULGATED VILLAGE (પ્રમોલગેશન થયેલ ગામ માટે જુના સરવે નંબર પરથી નવો સરવે નંબર)</option>
+	<option value="7">ENTRY LIST BY MONTH-YEAR (વર્ષ અને મહિના મુજબ નોંધોની વિગત)</option>
+	<option value="8">INTEGRATED SURVEY NO DETAILS (સરવે નંબરને લગતી સંપૂર્ણ માહિતી)</option>
+	<option value="9">REVENUE CASE DETAILS (જમીન રેકર્ડ ને લગતા કેસની વિગત)</option>
+	<option value="10">KNOW KHATA BY OWNER NAME (ખાતેદારના નામ પરથી ખાતુ જાણવા)</option>
+	<option value="16">KNOW OWNER DETAILS IN OTHER LANGUAGE (ખાતેદારની વિગતો અન્ય ભાષામાં જાણવા)</option>
+
+</select>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div id="ContentPlaceHolder1_div_view_main">
+                                    <div class="Div-Border-Side-New">
+                                        <div class="form-group">
+                                            <div class="col-xs-12 col-sm-6 col-md-3 col-lg-3">
+                                                <div class="control-label text-success">
+                                                    <strong>District (જીલ્લો)</strong>
+                                                </div>
+                                                <div class="control-label">
+                                                    <select name="ctl00$ContentPlaceHolder1$ddlDistrict" id="ContentPlaceHolder1_ddlDistrict" class="form-control">
+	<option selected="selected" value="0">પસંદ કરો</option>
+	<option value="01">કચ્છ</option>
+	<option value="02">બનાસકાંઠા</option>
+	<option value="03">પાટણ</option>
+	<option value="04">મહેસાણા</option>
+	<option value="05">સાબરકાંઠા</option>
+	<option value="06">ગાંધીનગર</option>
+	<option value="07">અમદાવાદ</option>
+	<option value="08">સુરેન્દ્રનગર</option>
+	<option value="09">રાજકોટ</option>
+	<option value="10">જામનગર</option>
+	<option value="11">પોરબંદર</option>
+	<option value="12">જુનાગઢ</option>
+	<option value="13">અમરેલી</option>
+	<option value="14">ભાવનગર</option>
+	<option value="15">આણંદ</option>
+	<option value="16">ખેડા</option>
+	<option value="17">પંચમહાલ</option>
+	<option value="18">દાહોદ</option>
+	<option value="19">વડોદરા</option>
+	<option value="20">નર્મદા</option>
+	<option value="21">ભરુચ</option>
+	<option value="22">સુરત</option>
+	<option value="23">ડાંગ</option>
+	<option value="24">નવસારી</option>
+	<option value="25">વલસાડ</option>
+	<option value="26">તાપી</option>
+	<option value="27">દેવભુમિ દ્વારકા</option>
+	<option value="28">મોરબી</option>
+	<option value="29">ગીર સોમનાથ</option>
+	<option value="30">બોટાદ</option>
+	<option value="31">અરવલ્લી</option>
+	<option value="32">મહિસાગર</option>
+	<option value="33">છોટાઉદેપુર</option>
+	<option value="34">વાવ-થરાદ</option>
+
+</select>
+                                                </div>
+                                            </div>
+                                            <div class="col-xs-12 col-sm-6 col-md-3 col-lg-3">
+                                                <div class="control-label text-success">
+                                                    <strong>Taluka (તાલુકો)</strong>
+                                                </div>
+                                                <div class="control-label">
+                                                    <select name="ctl00$ContentPlaceHolder1$ddlTaluka" id="ContentPlaceHolder1_ddlTaluka" class="form-control" onclick="return Taluka_Validation();">
+
+</select>
+                                                </div>
+                                            </div>
+                                            <div class="col-xs-12 col-sm-6 col-md-3 col-lg-3">
+                                                <div class="control-label text-success">
+                                                    <strong>Village (ગામ)</strong>
+                                                </div>
+                                                <div class="control-label">
+                                                    <select name="ctl00$ContentPlaceHolder1$ddlVillage" id="ContentPlaceHolder1_ddlVillage" class="form-control" onclick="return Village_Validation();">
+
+</select>
+                                                </div>
+                                            </div>
+                                            <div id="ContentPlaceHolder1_divSurvayno_khatano" class="col-xs-12 col-sm-6 col-md-3 col-lg-3">
+                                                <div class="control-label text-success">
+                                                    
+                                                </div>
+                                                <div class="control-label">
+                                                    
+                                                    
+                                                    
+                                                    
+                                                    
+                                                    
+                                                    
+                                                    
+                                                    
+                                                    
+                                                    
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div id="ContentPlaceHolder1_DivCaptcha">
+                                            <div class="form-group">
+                                                <div class="col-xs-12 col-sm-6 col-md-3 col-lg-3 text-center">
+                                                    <div class="control-label text-success">
+                                                        <img id="ContentPlaceHolder1_i_captcha_1" src="data:image/png;base64," />
+                                                    </div>
+                                                    <div class="control-label">
+                                                        <input name="ctl00$ContentPlaceHolder1$txt_captcha_1" type="text" maxlength="6" id="ContentPlaceHolder1_txt_captcha_1" onclick="return Sno_Validation();" class="form-control" placeholder="Enter Text Shown Above" autocomplete="off" />
+                                                        
+                                                    </div>
+                                                    <div class="control-label  text-success">
+                                                        <a id="ContentPlaceHolder1_lb_refresh_1" href="javascript:__doPostBack(&#39;ctl00$ContentPlaceHolder1$lb_refresh_1&#39;,&#39;&#39;)">Refresh Code</a>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <br />
+                                    <div class="form-group">
+                                        <div class="col-xs-12 col-sm-12 col-md-12 col-lg-12 text-center">
+                                            <input type="submit" name="ctl00$ContentPlaceHolder1$btnGo" value="Get Record Detail" onclick="return Land_Record_Validation();" id="ContentPlaceHolder1_btnGo" class="btn btn-primary " />
+                                            <input type="submit" name="ctl00$ContentPlaceHolder1$btnCancel" value="Cancel" id="ContentPlaceHolder1_btnCancel" class="btn btn-danger" />
+                                        </div>
+                                    </div>
+                                </div>
+                                
+                                
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <!--container end-->
+    
+
+            <!--small footer start -->
+            <footer class="footer-small">
+                <div class="container">
+                    <div class="row">
+                        <div class="col-xs-12 col-sm-12 col-md-12 col-lg-12">
+                            <div class="copyright">
+                                Content Owned by Revenue Department, Government of Gujarat
+                                        <br />
+                                &copy; Developed by National Informatics Centre (NIC), Gujarat State Centre, Gandhinagar
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </footer>
+            <!--small footer end-->
+
+        </div>
+        <script src="js/slick.js"></script>
+
+        <script type="text/javascript">
+            $(document).on('ready', function () {
+
+                $(".vertical").slick({
+                    dots: true,
+                    vertical: false,
+                    slidesToShow: 3,
+                    autoplay: true,
+                    autoplayspeed: 500,
+                    responsive: [
+                    {
+                        breakpoint: 1024,
+                        settings: {
+                            slidesToShow: 3
+                        }
+                    },
+                    {
+                        breakpoint: 600,
+                        settings: {
+                            slidesToShow: 2
+                        }
+                    },
+                    {
+                        breakpoint: 480,
+                        settings: {
+                            slidesToShow: 1
+                        }
+                    }
+                    ]
+                });
+
+            });
+        </script>
+
+    
+
+<script type="text/javascript">
+//<![CDATA[
+(function() {var fn = function() {$get("ContentPlaceHolder1_ToolkitScriptManager1_HiddenField").value = '';Sys.Application.remove_init(fn);};Sys.Application.add_init(fn);})();Sys.Application.add_init(function() {
+    $create(Sys.Extended.UI.FilteredTextBoxBehavior, {"ValidChars":"0123456789","id":"ContentPlaceHolder1_Ftecapcha"}, null, null, $get("ContentPlaceHolder1_txt_captcha_1"));
+});
+//]]>
+</script>
+</form>
+</body>
+</html>
+

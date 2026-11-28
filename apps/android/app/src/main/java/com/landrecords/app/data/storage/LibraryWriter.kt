@@ -50,9 +50,34 @@ class LibraryWriter(private val context: Context) {
         Filed(pdfPath, sourceFile.absolutePath)
     }
 
-    private fun writeViaMediaStore(relSubDir: String, name: String, mime: String, bytes: ByteArray): String {
+    /**
+     * Writes one file at the root of the visible library — `Documents/LandRecords/<name>` —
+     * rather than under a survey folder. Was used by the pre-cutover Handover export (a copy
+     * reachable by a file manager or a USB cable, deleted in the schema collapse); kept here as
+     * the one function that knows how to place a file at the library root, for whatever future
+     * whole-library export replaces it.
+     */
+    fun writeToLibraryRoot(name: String, mime: String, bytes: ByteArray): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            writeViaMediaStore("", name, mime, bytes)
+        } else {
+            val base = LandRecordsStorage.libraryRoot().apply { mkdirs() }
+            File(base, name).apply { writeBytes(bytes) }.absolutePath
+        }
+
+    /**
+     * Writes [bytes] into the shared Documents/LandRecords/[relSubDir] via MediaStore.
+     *
+     * Internal (not private) because [com.landrecords.app.data.restore.Projection] is this
+     * class's second caller: a `File(...).writeBytes(...)` into Documents/ throws EACCES on
+     * API 29+ (WRITE_EXTERNAL_STORAGE is capped at maxSdkVersion=28, there is no
+     * requestLegacyExternalStorage, targetSdk is 36), which is exactly why this method exists
+     * rather than a plain File write. The projection must go through the SAME path [writeRecord]
+     * does, not reinvent it.
+     */
+    internal fun writeViaMediaStore(relSubDir: String, name: String, mime: String, bytes: ByteArray): String {
         val resolver = context.contentResolver
-        val fullRel = "${Environment.DIRECTORY_DOCUMENTS}/${LandRecordsStorage.ROOT_DIR_NAME}/$relSubDir"
+        val fullRel = "${Environment.DIRECTORY_DOCUMENTS}/${LandRecordsStorage.ROOT_DIR_NAME}/$relSubDir".trimEnd('/')
         val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
         // Replace any existing file at this logical path so re-fetch overwrites cleanly.

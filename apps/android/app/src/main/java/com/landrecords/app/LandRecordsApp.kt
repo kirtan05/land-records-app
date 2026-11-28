@@ -3,10 +3,6 @@ package com.landrecords.app
 import android.app.Application
 import com.landrecords.app.data.LandRecordsRepository
 import com.landrecords.app.data.db.AppDatabase
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 
 class LandRecordsApp : Application() {
 
@@ -17,8 +13,6 @@ class LandRecordsApp : Application() {
     val libraryWriter: com.landrecords.app.data.storage.LibraryWriter by lazy {
         com.landrecords.app.data.storage.LibraryWriter(this)
     }
-
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
@@ -36,21 +30,21 @@ class LandRecordsApp : Application() {
             }
             prevHandler?.uncaughtException(thread, ex)
         }
-        // pdfbox needs its resource loader wired to a context before any merge.
+        // pdfbox needs its resource loader wired to a context before any merge — retained: Task
+        // 7's projection merges VF-7/12 scans and iRCMS orders on the restore path, and
+        // web/PdfMerge.kt is still reachable from SurveyDetailScreen/Exporter/FetchFiler.
+        // Deleting this turns every merge into a null return with a warning in the log.
         com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(applicationContext)
-        appScope.launch {
-            repository.seedIfEmpty()
-            // Backfill the already-generated desktop records (pushed to the app's files dir).
-            com.landrecords.app.data.storage.SeedImporter.run(this@LandRecordsApp, repository, libraryWriter)
-            // Clean AnyRoR "- <code>" suffixes off village names, then collapse duplicate cards.
-            repository.stripPlaceCodeSuffixes()
-            // Collapse a village saved twice in two scripts (Bharoda vs ભરોડા) — moves its files
-            // and rewrites its stored paths — before the plain same-script duplicate merge.
-            repository.migrateCrossScriptPlaces(this@LandRecordsApp)
-            repository.mergeDuplicateProperties()
-            // NB: the fetch-queue resume lives in MainActivity.resumeFetchQueue(), not here — a
-            // foreground service can only be started while the app is foreground (Android 12+),
-            // which Application.onCreate cannot guarantee.
-        }
+        // Everything else that used to run here — seedIfEmpty (fabricated Bharoda/Sundalpura/
+        // Valetva rows), the bundled desktop SeedImporter, stripPlaceCodeSuffixes,
+        // migrateCrossScriptPlaces, mergeDuplicateProperties — is deleted in the schema
+        // collapse, not ported: it was all Room-era place-name dedup machinery, and a place is
+        // now `place.uid`, a code triple, with `place_merge` handling provisional→real. Per spec
+        // §7 step 5, a clean install stays empty until Settings → Backfill data runs; nothing
+        // else may write data on launch.
+        //
+        // NB: the fetch-queue resume lives in MainActivity.resumeFetchQueue(), not here — a
+        // foreground service can only be started while the app is foreground (Android 12+),
+        // which Application.onCreate cannot guarantee.
     }
 }

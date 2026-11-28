@@ -1,0 +1,51 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "land-worker",
+  "main": "src/index.ts",
+  // Must not exceed the bundled workerd's build date, or local dev and tests
+  // fail with ERR_FUTURE_COMPATIBILITY_DATE. Bump alongside `npm update wrangler`.
+  "compatibility_date": "2026-07-22",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Routes on the existing zone. spine already owns /users/*, /syncs/* and
+  // /api/* — this Worker must never claim those. A /land-canary/* route proved
+  // precedence over the Pages site before any device was pointed here, and was
+  // removed once verified; docs/RUNBOOK-land-worker.md carries its replacement.
+  "routes": [
+    { "pattern": "kirtanjain.com/land/*", "zone_name": "kirtanjain.com" }
+  ],
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "land-records",
+      // from `wrangler d1 create land-records`
+      "database_id": "9d487df0-5573-4092-9610-74bfd6ecc39e",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  "r2_buckets": [
+    { "binding": "BUCKET", "bucket_name": "land-records" }
+  ],
+
+  "vars": {
+    // Seconds a laptop holds a claim before it may be reclaimed. Longer than
+    // the slowest realistic AnyRoR fetch, short enough that a dead laptop
+    // does not strand a job for an afternoon.
+    "CLAIM_TTL_SECONDS": "900",
+    // Lifetime of a presigned R2 URL.
+    "PRESIGN_TTL_SECONDS": "900",
+    // Re-open device registration. Normally off; flipped only while enrolling.
+    "ALLOW_REGISTRATION": "false"
+  },
+
+  "observability": { "enabled": true, "head_sampling_rate": 1 }
+
+  // Secrets, set with `wrangler secret put`:
+  //   AUTH_PEPPER            — HMAC key for stored device tokens
+  //   ADMIN_TOKEN            — guards POST /land/devices
+  //   R2_ACCESS_KEY_ID       — R2 API token, for presigning
+  //   R2_SECRET_ACCESS_KEY   — R2 API token secret
+  //   R2_ACCOUNT_ID          — for the S3 endpoint host
+}

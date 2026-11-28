@@ -48,7 +48,7 @@ const CONTENT_COLS = {
   survey_link: ['current_survey_uid', 'old_token', 'state', 'source'],
 
   // ---- §1.3 everything below survey -------------------------------------
-  record_set: ['survey_uid', 'record_type', 'doc_count', 'as_of'],
+  record_set: ['survey_uid', 'record_type', 'doc_count', 'as_of', 'blob_sha'],
   ircms_case: [
     'survey_uid', 'data_id', 'case_no', 'case_status', 'office', 'dtv', 'parties', 'survno',
     'disposal_date', 'disposal_type', 'no_appellant', 'court_no',

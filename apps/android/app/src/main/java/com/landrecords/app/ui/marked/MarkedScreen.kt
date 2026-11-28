@@ -34,7 +34,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,10 +77,8 @@ fun MarkedScreen(onBack: () -> Unit) {
     val vm: MarkedViewModel = viewModel(
         factory = viewModelFactory { initializer { MarkedViewModel(app.repository, app) } },
     )
+    // Reactive off the mark table now (Task 9) — no more on-appear JSON-manifest walk to remember.
     val rows by vm.rows.collectAsStateWithLifecycle()
-    // Marked cases/scans live in JSON manifests (no reactive source) — re-walk them each time the
-    // screen appears so a colour just set on the Cases/Scans screen shows here on return.
-    LaunchedEffect(Unit) { vm.reload() }
 
     // Colour → its rows, only the colours that actually have marks (built-ins + custom, in order).
     val groups = Marks.all().mapNotNull { c ->

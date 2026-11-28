@@ -61,6 +61,7 @@ import com.landrecords.app.ui.theme.LandSize
 import com.landrecords.app.ui.theme.LandType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -70,7 +71,7 @@ import java.util.Locale
 /** Loads a survey's on-site captures (site.json) and files new GPS fixes / geo-tagged photos. */
 class SiteVisitViewModel(
     private val app: LandRecordsApp,
-    private val surveyId: Long,
+    private val surveyUid: String,
 ) : ViewModel() {
 
     data class SiteUi(
@@ -90,18 +91,21 @@ class SiteVisitViewModel(
 
     init {
         viewModelScope.launch {
-            val snap = app.repository.snapshot(surveyId)
-            if (snap == null) {
+            val survey = app.repository.observeSurveyRow(surveyUid).first()
+            val place = survey?.let { app.repository.placeById(it.placeId) }
+            if (survey == null || place == null) {
                 ui.value = SiteUi(true, "", "", "", "", "", emptyList())
                 return@launch
             }
-            val (survey, prop) = snap
-            val visits = SiteStore.read(app, prop.district, prop.taluka, prop.village, survey.surveyNo)
+            val d = place.englishName(app, com.landrecords.app.data.PlaceRow.Level.DISTRICT)
+            val t = place.englishName(app, com.landrecords.app.data.PlaceRow.Level.TALUKA)
+            val v = place.englishName(app, com.landrecords.app.data.PlaceRow.Level.VILLAGE)
+            val visits = SiteStore.read(app, d, t, v, survey.surveyNo)
             ui.value = SiteUi(
                 loaded = true,
                 surveyNo = survey.surveyNo,
-                district = prop.district, taluka = prop.taluka, village = prop.village,
-                villageLatin = prop.village,
+                district = d, taluka = t, village = v,
+                villageLatin = v,
                 visits = visits,
             )
         }
@@ -178,13 +182,13 @@ private data class PendingPhoto(val ts: Long, val file: File)
  */
 @Composable
 fun SiteVisitScreen(
-    surveyId: Long,
+    surveyUid: String,
     onBack: () -> Unit,
 ) {
     val app = landApp()
     val context = LocalContext.current
     val vm: SiteVisitViewModel = viewModel(
-        factory = viewModelFactory { initializer { SiteVisitViewModel(app, surveyId) } },
+        factory = viewModelFactory { initializer { SiteVisitViewModel(app, surveyUid) } },
     )
     val ui by vm.ui.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
