@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // District-wide parallel orchestrator for the AnyRoR village runner (run-village-anyror.mjs via
-// village-loop.sh): every village of Anand (15) and Kheda (16), N at a time, each worker in its own
-// Xvfb server and Chrome profile, so nothing ever opens on the desktop.
+// village-loop.sh --once): every village of Anand (15) and Kheda (16), N at a time, sharing one
+// Xvfb (:90), one single-thread Unix-socket solver, and one headed Chrome per --workers-per-chrome
+// workers via CDP (isolated BrowserContexts), so nothing ever opens on the desktop.
 //
-//   setsid nohup node packages/captcha/runners/district-run.mjs --workers=6 >/dev/null 2>&1 &
+//   setsid nohup node packages/captcha/runners/district-run.mjs --workers=8 >/dev/null 2>&1 &
 //   node packages/captcha/runners/district-run.mjs --status      # one screen, no side effects
 //   node packages/captcha/runners/district-run.mjs --dry         # queue plan + first assignments
 //   node packages/captcha/runners/district-run.mjs --stop        # drain: kill loops (not runners), wait for runners, exit
@@ -11,19 +12,21 @@
 //
 // Options: --workers=N (persisted; changeable on restart) · --only=Name[,Name] (restrict the queue) ·
 //   --runner-arg=<flag> (repeatable, or everything after `--`: passed to the loop/runner, e.g. --max=3) ·
-//   --stagger=SEC (min gap between two launches, default 120) · --clear-halt · --no-offload ·
-//   --offload-existing (also offload villages that were already finished before the district run;
-//   by default those are left alone, offload 'existing' in queue.json).
+//   --stagger=SEC (min gap between two launches, default 30) · --display=N (default 90) ·
+//   --workers-per-chrome=N (default 4) · --proxy=<url> · --isolated-chrome · --legacy-loop ·
+//   --clear-halt · --no-offload · --offload-existing.
 //
-// Worker k: Xvfb :(90+k), profile .chrome-profile-anyror-w<k> (copied from -auto on first use),
-//   env DISPLAY=:(90+k), WAYLAND_DISPLAY unset, XDG_SESSION_TYPE=x11, `nice -n 15 ionice -c3`.
+// Zero-idle rotation: after a 300-survey session finishes cleanly (code 0, remaining > 0), the
+// village rests 15–25 min while the worker slot immediately picks up the next village (started
+// villages prioritized over untouched ones).
 // WAF (loop exit 3): blocks.log line, 3 h global cooldown (nothing new starts; live loops are left
 //   alone), worker target -> max(1, N-2). More than 3 blocks in 24 h -> output/_district/HALT.
 //   Several loops exiting 3 inside one cooldown count as one block event.
+// Site/network down (loop exit 4): 15 min global site pause (no new launches, no attempt burned).
 // Other non-zero exit: retry the village after 30 min, failed after 3 attempts.
 // Village finished -> drive-offload.sh <Name> <DISTRICT_EN> <Taluka_en> in the background, one at a time.
 // Disk: < 12 GB free on the repo filesystem -> no new villages.
-// Files: output/_district/{queue.json, orchestrator.log, blocks.log, HALT, orchestrator.lock, orchestrator.pid, w<k>.out}
+// Files: output/_district/{queue.json, orchestrator.log, blocks.log, HALT, orchestrator.lock, orchestrator.pid, solver.sock, w<k>.out}
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync, openSync,
   statSync, cpSync, unlinkSync } from 'node:fs';
@@ -181,7 +184,7 @@ function status() {
   const orch = alive(pid) && cmdline(pid).some((a) => a.endsWith('district-run.mjs'));
   const now = Date.now();
   console.log(`== district-run ${new Date().toLocaleString('en-GB')} ==  orchestrator: ${orch ? `running (pid ${pid})` : 'NOT running'}${existsSync(HALT) ? '   !! HALT: ' + readFileSync(HALT, 'utf8').trim() : ''}`);
-  console.log(`worker target ${Q.target_workers ?? '-'}   cooldown ${Q.cooldown_until && Date.parse(Q.cooldown_until) > now ? 'remaining ' + fmtDur(Date.parse(Q.cooldown_until) - now) : 'none'}   blocks so far ${Q.block_events.length} (24 h: ${Q.block_events.filter((b) => now - Date.parse(b) < 24 * H).length})   disk free ${gb(freeBytes())}`);
+  console.log(`worker target ${Q.target_workers ?? '-'}   cooldown ${Q.cooldown_until && Date.parse(Q.cooldown_until) > now ? 'remaining ' + fmtDur(Date.parse(Q.cooldown_until) - now) : 'none'}${Q.site_pause_until && Date.parse(Q.site_pause_until) > now ? '   site-pause ' + fmtDur(Date.parse(Q.site_pause_until) - now) : ''}   blocks so far ${Q.block_events.length} (24 h: ${Q.block_events.filter((b) => now - Date.parse(b) < 24 * H).length})   disk free ${gb(freeBytes())}`);
   console.log('');
   console.log('wkr disp village                   surveys        last log');
   const running = Q.villages.filter((v) => v.status === 'running').sort((a, b) => a.worker - b.worker);
@@ -370,6 +373,12 @@ function onExit(name, code, sig) {
   } else if (code === 3) {
     v.status = 'pending';
     onBlock(v, now);
+  } else if (code === 4) {
+    // 5 consecutive errors (site/network down): pause launches 15 min without burning village attempts.
+    v.status = 'pending';
+    v.retry_after = new Date(now + RETRY_MS).toISOString();
+    Q.site_pause_until = new Date(now + 15 * MIN).toISOString();
+    log(`  ${name} exited 4 (site/network down) — 15m global launch pause until ${Q.site_pause_until}`);
   } else {
     v.attempts = (v.attempts || 0) + 1;
     if (v.attempts >= MAX_ATTEMPTS) { v.status = 'failed'; log(`  ${name} FAILED after ${v.attempts} attempts`); }
@@ -442,7 +451,7 @@ export function pickNextVillage(villages, { only = null, now = Date.now(), maxPa
 }
 
 // ---------------------------------------------------------------------------- scheduler
-let lastLaunch = 0, diskLow = false, cooldownLogged = false;
+let lastLaunch = 0, diskLow = false, cooldownLogged = false, sitePauseLogged = false;
 async function tick() {
   if (draining) return;
   const now = Date.now();
@@ -458,6 +467,9 @@ async function tick() {
   const cd = Q.cooldown_until && Date.parse(Q.cooldown_until) > now;
   if (cd) { if (!cooldownLogged) { log(`cooldown until ${Q.cooldown_until} — no new villages`); cooldownLogged = true; } return; }
   if (cooldownLogged) { log(`cooldown over — resuming with worker target ${Q.target_workers}`); cooldownLogged = false; }
+  const sp = Q.site_pause_until && Date.parse(Q.site_pause_until) > now;
+  if (sp) { if (!sitePauseLogged) { log(`site pause until ${Q.site_pause_until} — no new villages`); sitePauseLogged = true; } return; }
+  if (sitePauseLogged) { log(`site pause over — resuming`); sitePauseLogged = false; }
   const free = freeBytes();
   if (free < MIN_FREE) { if (!diskLow) log(`disk free ${gb(free)} < 12 GB — no new villages`); diskLow = true; return; }
   if (diskLow) { log(`disk free ${gb(free)} — recovered`); diskLow = false; }

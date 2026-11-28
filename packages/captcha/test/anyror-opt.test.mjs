@@ -6,7 +6,7 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isBlockedHtml, extractAlertFromHtml } from '../runners/run-village-anyror.mjs';
+import { isBlockedHtml, extractAlertFromHtml, classifyFetchError } from '../runners/run-village-anyror.mjs';
 import { pickNextVillage } from '../runners/district-run.mjs';
 
 const PKG_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -22,6 +22,11 @@ test('isBlockedHtml and extractAlertFromHtml handle normal, WAF, and alert HTML'
   const html = "<script>Sys.Application.add_init(function(){ alert('નોંધ મળેલ નથી\\nTry again'); });</script>";
   assert.equal(extractAlertFromHtml(html), 'નોંધ મળેલ નથી\nTry again');
   assert.equal(extractAlertFromHtml('<html><script>console.log(1)</script></html>'), '');
+
+  assert.equal(classifyFetchError('TypeError: Failed to fetch'), 'drop');
+  assert.equal(classifyFetchError('net::ERR_CONNECTION_RESET'), 'drop');
+  assert.equal(classifyFetchError('net::ERR_INTERNET_DISCONNECTED'), 'offline');
+  assert.equal(classifyFetchError('fetch timeout after 150 s'), 'other');
 });
 
 test('pickNextVillage prioritizes started villages, respects retry_after and maxPartial', () => {

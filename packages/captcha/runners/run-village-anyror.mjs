@@ -278,6 +278,12 @@ export const extractAlertFromHtml = (html) => {
   }
   return '';
 };
+export const classifyFetchError = (msg) => {
+  const s = String(msg || '');
+  if (/ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ENOTFOUND|EAI_AGAIN/i.test(s)) return 'offline';
+  if (/Failed to fetch|Load failed|NetworkError|ERR_CONNECTION_RESET|ERR_EMPTY_RESPONSE|ERR_CONNECTION_CLOSED|ERR_CONNECTION_ABORTED|ERR_SSL_PROTOCOL_ERROR|ERR_FAILED/i.test(s)) return 'drop';
+  return 'other';
+};
 const blockedError = () => Object.assign(new Error('WAF block page'), { blocked: true });
 
 const SEL = {
@@ -472,8 +478,24 @@ function createLane(id, formStats) {
         clearTimeout(tid);
       }
     }, { url: actionUrl, entries: Object.entries(paramsObj), ms: timeoutMs });
-    if (!res.ok) throw new Error(res.error);
-    if (isBlockedHtml(res.html)) throw blockedError();
+    if (!res.ok) {
+      if (classifyFetchError(res.error) === 'drop') {
+        try {
+          await page.goto(ANYROR_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
+          if (await isBlocked()) throw blockedError();
+          needFresh = true;
+          throw new Error(`fetch dropped (recovered on probe): ${res.error}`);
+        } catch (ge) {
+          if (ge.blocked) throw ge;
+          if (classifyFetchError(ge.message) === 'drop') {
+            throw Object.assign(new Error(`connection dropped on fetch + probe: ${ge.message.split('\n')[0]}`), { connDrop: true });
+          }
+          throw ge;
+        }
+      }
+      throw new Error(res.error);
+    }
+    if (res.status === 403 || res.status === 429 || isBlockedHtml(res.html)) throw blockedError();
     return res;
   }
 
@@ -840,13 +862,6 @@ async function renderDetailArtifacts(targetPage, s, place, htmlContent) {
   return { dir, entries: rows.length, deeds: meta.deeds.length, owners: holders.owners.length, area: meta.total_area };
 }
 
-/** On the detail page: pristine-DOM fields first, then HTML, JSON, and the clean PDF. */
-async function capture(s, place) {
-  // Wait for DOM + detail label + fonts (skip decorative header images hidden by applyCleanFormat).
-  await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-  return renderDetailArtifacts(page, s, place, await page.content());
-}
-
 function loadCssAssetMap() {
   const base = join(ROOT, 'assets/anyror-css');
   const map = new Map();
@@ -978,7 +993,7 @@ async function main() {
     const laneCount = Math.min(LANES, targets.length);
     for (let k = 1; k < laneCount; k++) lanes.push(createLane(k, formStats));
 
-    let nextIdx = 0, consecutiveErrors = 0, aborted = false;
+    let nextIdx = 0, consecutiveErrors = 0, consecutiveDrops = 0, aborted = false;
     async function runWorkerLane(lane) {
       if (lane.id > 0) await lane.waitMs(lane.id * (3000 + Math.floor(Math.random() * 2000)));
       while (!aborted) {
@@ -999,11 +1014,11 @@ async function main() {
           const tSub = Date.now();
           const r = await lane.solveAndSubmit(picked.value);
           const subMs = Date.now() - tSub;
-          if (r.dry) { surveyLog(s, 'dry', Date.now() - t0, `solve ${r.tries.join(',')} form=${how}`); consecutiveErrors = 0; }
+          if (r.dry) { surveyLog(s, 'dry', Date.now() - t0, `solve ${r.tries.join(',')} form=${how}`); consecutiveErrors = 0; consecutiveDrops = 0; }
           else if (r.ok && MODE === 'fetch') {
             log(`${lane.prefix}    fetched in ${(subMs / 1000).toFixed(1)}s — queued local JSON/PDF`);
             pdfQueue.enqueue({ s, rec, place, html: r.html, t0, fetchDoneMs: Date.now(), tries: r.tries, how, prefix: lane.prefix });
-            consecutiveErrors = 0;
+            consecutiveErrors = 0; consecutiveDrops = 0;
           } else if (r.ok) {
             const tCap = Date.now();
             const c = await lane.capture(s, place);
@@ -1012,14 +1027,15 @@ async function main() {
             delete rec.why; delete rec.permanent;
             surveyLog(s, 'done', Date.now() - t0, `captcha ${r.tries.join(',')} entries=${c.entries} deeds=${c.deeds} owners=${c.owners} form=${how}`);
             log(`${lane.prefix}  saved → output/${dirToken(s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'}, submit=${(subMs / 1000).toFixed(1)}s, cap=${(capMs / 1000).toFixed(1)}s)`);
-            consecutiveErrors = 0;
+            consecutiveErrors = 0; consecutiveDrops = 0;
           } else if (r.answered) {
             Object.assign(rec, { status: 'failed', permanent: true, why: `site answered: ${r.answered}`, at: ts(), sessions: (rec.sessions || 0) + 1 });
             surveyLog(s, 'answered', Date.now() - t0, r.answered);
-            consecutiveErrors = 0;
+            consecutiveErrors = 0; consecutiveDrops = 0;
           } else {
             Object.assign(rec, { status: 'failed', why: `captcha rejected ${MAX_CAPTCHA_TRIES}×`, at: ts(), sessions: (rec.sessions || 0) + 1 });
             surveyLog(s, 'failed', Date.now() - t0, `captcha ${r.tries.join(',')}`);
+            consecutiveDrops = 0;
             consecutiveErrors++;
           }
         } catch (e) {
@@ -1032,15 +1048,29 @@ async function main() {
             break;
           }
           lane.markNeedFresh(true);
-          log(`${lane.prefix}  ERROR: ${e.message.split('\n')[0]}`);
-          if (!DRY) Object.assign(rec, { status: 'failed', why: e.message.split('\n')[0].slice(0, 200), at: ts(),
-            sessions: (rec.sessions || 0) + 1, ...(e.permanent ? { permanent: true } : {}) });
-          surveyLog(s, DRY ? 'dry-error' : 'error', Date.now() - t0, e.message.split('\n')[0].slice(0, 200));
-          if (++consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-            log(`${consecutiveErrors} consecutive errors — ending the session (exit 4).`);
-            exitCode = 4;
-            aborted = true;
-            break;
+          if (e.connDrop) {
+            // Leave survey pending; repeated connection drops on fetch + probe look like a silent WAF drop.
+            log(`${lane.prefix}  CONN DROP: ${e.message.split('\n')[0]}`);
+            surveyLog(s, DRY ? 'dry-error' : 'conn-drop', Date.now() - t0, e.message.split('\n')[0].slice(0, 200));
+            if (++consecutiveDrops >= 2) {
+              surveyLog(s, 'waf-block', Date.now() - t0, 'repeated connection drop');
+              log(`${lane.prefix}repeated connection drops — treating as WAF block (exit 3).`);
+              exitCode = 3;
+              aborted = true;
+              break;
+            }
+          } else {
+            consecutiveDrops = 0;
+            log(`${lane.prefix}  ERROR: ${e.message.split('\n')[0]}`);
+            if (!DRY) Object.assign(rec, { status: 'failed', why: e.message.split('\n')[0].slice(0, 200), at: ts(),
+              sessions: (rec.sessions || 0) + 1, ...(e.permanent ? { permanent: true } : {}) });
+            surveyLog(s, DRY ? 'dry-error' : 'error', Date.now() - t0, e.message.split('\n')[0].slice(0, 200));
+            if (++consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+              log(`${consecutiveErrors} consecutive errors — ending the session (exit 4).`);
+              exitCode = 4;
+              aborted = true;
+              break;
+            }
           }
         } finally {
           if (!DRY) saveState(st);
