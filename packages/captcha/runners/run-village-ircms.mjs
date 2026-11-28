@@ -22,6 +22,7 @@ import { extractCaseList, openDetailByKey, processCases } from '../../core/scrap
 import { normalizeSurvey } from '../../core/normalize.mjs';
 import { searchWithAutoCaptcha } from '../solvers/ircms.mjs';
 import { REPO } from '../../core/repo-root.mjs';
+import { classifyNetError, isHardDrop, hasInternet } from './net-check.mjs';
 
 process.on('unhandledRejection', (err) => {
   if (/Page\.handleJavaScriptDialog/.test(String(err?.message || err))) return;
@@ -117,7 +118,17 @@ if (legacy) {
     catalog = JSON.parse(readFileSync(CAT, 'utf8'));
     codes = catalog.codes;
   } else {
-    const g = await walkGeo(want);
+    let g;
+    try {
+      g = await walkGeo(want);
+    } catch (e) {
+      if (classifyNetError(e.message) === 'offline' || !(await hasInternet())) {
+        console.log('Network offline during startup — exiting (exit 4).');
+        await closeBrowser();
+        process.exit(4);
+      }
+      throw e;
+    }
     if (await isBlocked()) await abortBlocked();
     const opts = await page.evaluate(() => Array.from(document.querySelector('#sel_survey_no').options).map((o) => ({ value: o.value, text: o.text })));
     const seen = new Set();
@@ -171,7 +182,7 @@ async function ensureGeo() {
   await page.waitForFunction(() => document.querySelector('#sel_survey_no')?.options.length > 1, { timeout: 25000 });
 }
 
-let consecutiveErrors = 0, consecutiveDrops = 0, remainingAllDone = true;
+let consecutiveErrors = 0, consecutiveDrops = 0, consecutiveOffline = 0, remainingAllDone = true;
 for (let i = 0; i < targets.length; i++) {
   const key = targets[i].normalized;
   const tag = `[${i + 1}/${targets.length}] ${key}`;
@@ -195,18 +206,28 @@ for (let i = 0; i < targets.length; i++) {
         consecutiveDrops = 0;
         if (++consecutiveErrors >= 5) { console.log('5 consecutive errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
       } catch (ge) {
-        if (/ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED/i.test(ge.message)) {
+        const online = await hasInternet();
+        if (!online || classifyNetError(ge.message) === 'offline') {
+          consecutiveDrops = 0;
+          console.log(`${tag} OFFLINE on probe: ${ge.message.split('\n')[0]}`);
+          if (++consecutiveOffline >= 2 && !online) { console.log('Network offline — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
           if (++consecutiveErrors >= 5) { console.log('5 consecutive offline errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
-        } else if (++consecutiveDrops >= 2) {
-          console.log('Repeated connection drops on fetch + probe — treating as WAF block (exit 3).');
-          await abortBlocked();
+        } else if (isHardDrop(ge.message)) {
+          consecutiveOffline = 0;
+          if (++consecutiveDrops >= 2) {
+            console.log('Repeated connection drops on fetch + probe — treating as WAF block (exit 3).');
+            await abortBlocked();
+          }
+        } else {
+          consecutiveDrops = 0; consecutiveOffline = 0;
+          if (++consecutiveErrors >= 5) { console.log('5 consecutive probe errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
         }
       }
       remainingAllDone = false;
       continue;
     } else if (outcome.kind === 'rows') {
       hadCases = true;
-      consecutiveDrops = 0;
+      consecutiveDrops = 0; consecutiveOffline = 0;
       console.log(`${tag} ${outcome.rows} cases — scraping…`);
       // Open details by KEY (form submit → new tab), not row clicks: the rebuilt
       // table's click can stall under Playwright; the key path never touches the UI.
@@ -218,22 +239,34 @@ for (let i = 0; i < targets.length; i++) {
       // Non-JSON reply to the search POST: the WAF's block page, not "no cases". Never mark done.
       await abortBlocked();
     } else if (outcome.kind === 'norecord') {
-      consecutiveDrops = 0; consecutiveErrors = 0;
+      consecutiveDrops = 0; consecutiveOffline = 0; consecutiveErrors = 0;
       console.log(`${tag} no cases`);
       markSurvey(key, { status: 'done', case_count: 0, orders: 0, note: 'no_cases', finished_at: new Date().toISOString() });
     } else {
-      consecutiveDrops = 0; remainingAllDone = false;
+      consecutiveDrops = 0; consecutiveOffline = 0; remainingAllDone = false;
       console.log(`${tag} ERROR: ${outcome.err}`);
       markSurvey(key, { status: 'error', error: outcome.err });
       if (++consecutiveErrors >= 5) { console.log('5 consecutive errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
     }
   } catch (e) {
     if (await isBlocked()) await abortBlocked();
-    consecutiveDrops = 0; remainingAllDone = false;
-    console.log(`${tag} EXCEPTION: ${e.message.split('\n')[0]}`);
-    markSurvey(key, { status: 'error', error: e.message.split('\n')[0] });
-    if (++consecutiveErrors >= 5) { console.log('5 consecutive errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
-    await page.waitForTimeout(3000);
+    remainingAllDone = false;
+    if (classifyNetError(e.message) === 'offline' || !(await hasInternet())) {
+      consecutiveDrops = 0;
+      console.log(`${tag} OFFLINE: ${e.message.split('\n')[0]}`);
+      if ((++consecutiveOffline >= 2 && !(await hasInternet())) || ++consecutiveErrors >= 5) {
+        console.log('Network offline — ending session (exit 4).');
+        await closeBrowser();
+        process.exit(4);
+      }
+      await page.waitForTimeout(3000);
+    } else {
+      consecutiveDrops = 0; consecutiveOffline = 0;
+      console.log(`${tag} EXCEPTION: ${e.message.split('\n')[0]}`);
+      markSurvey(key, { status: 'error', error: e.message.split('\n')[0] });
+      if (++consecutiveErrors >= 5) { console.log('5 consecutive errors — ending session (exit 4).'); await closeBrowser(); process.exit(4); }
+      await page.waitForTimeout(3000);
+    }
   }
   if (i < targets.length - 1) await pauseBetween(hadCases ? 900 : jitMin, hadCases ? 1500 : jitMax);
 }

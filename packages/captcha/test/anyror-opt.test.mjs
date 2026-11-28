@@ -2,11 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, existsSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { createConnection } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBlockedHtml, extractAlertFromHtml, classifyFetchError } from '../runners/run-village-anyror.mjs';
+import { classifyNetError, isHardDrop, hasInternet } from '../runners/net-check.mjs';
 import { pickNextVillage } from '../runners/district-run.mjs';
 
 const PKG_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -26,7 +27,35 @@ test('isBlockedHtml and extractAlertFromHtml handle normal, WAF, and alert HTML'
   assert.equal(classifyFetchError('TypeError: Failed to fetch'), 'drop');
   assert.equal(classifyFetchError('net::ERR_CONNECTION_RESET'), 'drop');
   assert.equal(classifyFetchError('net::ERR_INTERNET_DISCONNECTED'), 'offline');
-  assert.equal(classifyFetchError('fetch timeout after 150 s'), 'other');
+  assert.equal(classifyFetchError('fetch timeout after 150 s'), 'offline');
+
+  assert.equal(classifyNetError('net::ERR_NETWORK_CHANGED'), 'offline');
+  assert.equal(classifyNetError('net::ERR_ADDRESS_UNREACHABLE'), 'offline');
+  assert.equal(classifyNetError('net::ERR_CONNECTION_TIMED_OUT'), 'offline');
+  assert.equal(classifyNetError('page.goto: Timeout 25000ms exceeded.'), 'offline');
+  assert.equal(classifyNetError('something weird'), 'other');
+
+  assert.equal(isHardDrop('net::ERR_CONNECTION_RESET'), true);
+  assert.equal(isHardDrop('net::ERR_EMPTY_RESPONSE'), true);
+  assert.equal(isHardDrop('net::ERR_CONNECTION_CLOSED'), true);
+  assert.equal(isHardDrop('net::ERR_SSL_PROTOCOL_ERROR'), true);
+  assert.equal(isHardDrop('net::ERR_NETWORK_CHANGED'), false);
+  assert.equal(isHardDrop('net::ERR_INTERNET_DISCONNECTED'), false);
+  assert.equal(isHardDrop('Timeout 25000ms exceeded'), false);
+  assert.equal(isHardDrop('TypeError: Failed to fetch'), false);
+});
+
+test('hasInternet returns true on reachable TCP port and false when closed', async () => {
+  const srv = createServer((s) => s.end());
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  try {
+    assert.equal(await hasInternet({ timeoutMs: 1000, targets: [['127.0.0.1', port]] }), true);
+    await new Promise((r) => srv.close(r));
+    assert.equal(await hasInternet({ timeoutMs: 500, targets: [['127.0.0.1', port]] }), false);
+  } finally {
+    if (srv.listening) srv.close();
+  }
 });
 
 test('pickNextVillage prioritizes started villages, respects retry_after and maxPartial', () => {

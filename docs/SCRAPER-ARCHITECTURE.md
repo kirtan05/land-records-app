@@ -63,13 +63,12 @@ This document explains **what is running, why each design choice exists, measure
 ### 3.6 Event-Driven Form/Capture + Configurable Jitter
 - Replaced fixed `sleep` polls in `run-village-anyror.mjs` with `submitOutcome()` (`Promise.race` over result DOM / error banner / WAF text), single-evaluate `capture()`, and `--jitter=MIN-MAX` (default `2000-4000` ms).
 
-### 3.7 WAF Connection-Drop Detection & Exit-4 Site Pause
-- **Problem**: When FortiWeb drops a TCP connection rather than serving an HTML block page, in-browser `fetch()` throws `TypeError: Failed to fetch` / `ERR_CONNECTION_RESET`. Treating drops as ordinary errors caused exit `4` -> 30-min retries + attempt burn + burst launches across workers.
-- **Fix**:
-  - `classifyFetchError()` in `run-village-anyror.mjs` separates local offline errors (`ERR_INTERNET_DISCONNECTED`, `ERR_NAME_NOT_RESOLVED`) from suspected connection drops.
-  - On a connection drop, the runner executes a real `page.goto()` navigation probe to see if a WAF block page appears (`exit 3`); **2 consecutive connection drops** during fetch + probe abort as WAF block (`exit 3`).
-  - HTTP `403` / `429` responses abort immediately (`exit 3`).
-  - `district-run.mjs` (and `district-ircms.mjs`) treat `exit 4` (site/network outage) as a **15-minute `site_pause_until` global launch pause without incrementing village `attempts`**, preventing villages from being falsely marked `failed` during transient ISP/portal outages.
+### 3.7 WAF Connection-Drop Detection & Outage/Reconnect Handling
+- **Problem**: When FortiWeb drops a TCP connection rather than serving an HTML block page, in-browser `fetch()` throws `TypeError: Failed to fetch` / `ERR_CONNECTION_RESET`. Treating drops as ordinary errors caused exit `4` -> 30-min retries + attempt burn + burst launches across workers, whereas naive drop detection would mistake laptop Wi-Fi/Ethernet drops or power cuts (router outage) for WAF blocks.
+- **Fix (`packages/captcha/runners/net-check.mjs` + runners + orchestrators)**:
+  - `classifyNetError()` separates local/link/timeout errors (`ERR_INTERNET_DISCONNECTED`, `ERR_NAME_NOT_RESOLVED`, `ERR_NETWORK_CHANGED`, `ERR_ADDRESS_UNREACHABLE`, `ERR_CONNECTION_TIMED_OUT`, timeouts -> `'offline'`) from connection drops (`'drop'`), and `isHardDrop()` requires a real Chromium TCP reset/TLS abort (`ERR_CONNECTION_RESET`, `ERR_EMPTY_RESPONSE`, `ERR_CONNECTION_CLOSED`, `ERR_CONNECTION_ABORTED`, `ERR_SSL_PROTOCOL_ERROR`) on a `page.goto()` probe **plus** a positive `hasInternet()` TCP check (`1.1.1.1:443` / `8.8.8.8:53`, never target portals) before ever counting toward WAF `exit 3`.
+  - When `hasInternet()` is `false` (Wi-Fi/Ethernet drop, router power cut, upstream ISP outage), both runners exit **`4`** without marking surveys failed or incrementing survey `sessions`.
+  - Both `district-run.mjs` and `district-ircms.mjs` probe `hasInternet()` every `tick()` (20–30 s): while offline they set `network_offline`, pause launches and Drive offload without burning village `attempts` or triggering WAF cooldowns, and **automatically clear `site_pause_until` + transient `retry_after` timers for immediate resume** as soon as connectivity returns. HTTP `403`/`429` or two verified hard drops while online still abort immediately with `exit 3`.
 
 ### 3.8 Single-Process Python Batch Offload (`drive-offload.sh`)
 - **Problem**: Offloading finished villages previously shelled out per-file `stat` and `sha256sum` across thousands of files (~21,000 bash forks per village).

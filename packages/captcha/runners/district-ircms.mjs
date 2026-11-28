@@ -24,6 +24,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendF
 import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPO } from '../../core/repo-root.mjs';
+import { hasInternet } from './net-check.mjs';
 
 const isMain = !!process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const ROOT = REPO;
@@ -171,7 +172,7 @@ function status() {
   const orch = alive(pid) && cmdline(pid).some((a) => a.endsWith('district-ircms.mjs'));
   const now = Date.now();
   console.log(`== district-ircms ${new Date().toLocaleString('en-GB')} ==  orchestrator: ${orch ? `running (pid ${pid})` : 'NOT running'}${existsSync(HALT) ? '   !! HALT: ' + readFileSync(HALT, 'utf8').trim() : ''}`);
-  console.log(`worker target ${Q.target_workers ?? '-'}   cooldown ${Q.cooldown_until && Date.parse(Q.cooldown_until) > now ? 'remaining ' + fmtDur(Date.parse(Q.cooldown_until) - now) : 'none'}${Q.site_pause_until && Date.parse(Q.site_pause_until) > now ? '   site-pause ' + fmtDur(Date.parse(Q.site_pause_until) - now) : ''}   blocks so far ${Q.block_events.length} (24 h: ${Q.block_events.filter((b) => now - Date.parse(b) < 24 * H).length})`);
+  console.log(`worker target ${Q.target_workers ?? '-'}   cooldown ${Q.cooldown_until && Date.parse(Q.cooldown_until) > now ? 'remaining ' + fmtDur(Date.parse(Q.cooldown_until) - now) : 'none'}${Q.site_pause_until && Date.parse(Q.site_pause_until) > now ? '   site-pause ' + fmtDur(Date.parse(Q.site_pause_until) - now) : ''}${Q.network_offline ? '   network OFFLINE (since ' + Q.network_offline + ')' : ''}   blocks so far ${Q.block_events.length} (24 h: ${Q.block_events.filter((b) => now - Date.parse(b) < 24 * H).length})`);
   console.log('');
   console.log('wkr disp village                   surveys        last log');
   const running = Q.villages.filter((v) => v.status === 'running').sort((a, b) => a.worker - b.worker);
@@ -331,9 +332,13 @@ function onExit(name, code, sig) {
   } else if (code === 3) {
     v.status = 'pending';
     onBlock(v, now);
+  } else if (networkOffline && code !== 0 && code !== 2) {
+    v.status = 'pending';
+    delete v.retry_after;
+    log(`  ${name} exited ${code} while network offline — queued for immediate resume when internet returns`);
   } else if (code === 4) {
     v.status = 'pending';
-    v.retry_after = new Date(now + RETRY_MS).toISOString();
+    v.retry_after = new Date(now + 15 * MIN).toISOString();
     Q.site_pause_until = new Date(now + 15 * MIN).toISOString();
     log(`  ${name} exited 4 (site/network down) — 15m global launch pause until ${Q.site_pause_until}`);
   } else {
@@ -379,12 +384,33 @@ export function pickNextIrcmsVillage(villages, { only = null, now = Date.now(), 
   return eligible[0];
 }
 
-let lastLaunch = 0, cooldownLogged = false, sitePauseLogged = false;
+let lastLaunch = 0, cooldownLogged = false, sitePauseLogged = false, networkOffline = false;
 async function tick() {
   if (draining) return;
   const now = Date.now();
   for (const [name, w] of [...children]) if (!w.child && !alive(w.pid)) onExit(name, null, null);
   if (Q.villages.some((v) => v.status === 'running') && !alive(xvfbPid)) { log(`Xvfb :${SHARED_DISP} gone`); await ensureXvfb(SHARED_DISP); }
+  const online = await hasInternet();
+  if (!online) {
+    if (!networkOffline) {
+      networkOffline = true;
+      Q.network_offline = ts();
+      saveQueue();
+      log('network offline — pausing launches until internet returns (no WAF penalty, no attempts burned)');
+    }
+    return;
+  }
+  if (networkOffline) {
+    networkOffline = false;
+    delete Q.network_offline;
+    Q.site_pause_until = null;
+    sitePauseLogged = false;
+    for (const v of Q.villages) {
+      if (v.status === 'pending' && (v.last_exit === 4 || (v.last_exit === 1 && !v.attempts))) delete v.retry_after;
+    }
+    saveQueue();
+    log('network back online — resuming launches immediately');
+  }
   if (existsSync(HALT)) return;
   const cd = Q.cooldown_until && Date.parse(Q.cooldown_until) > now;
   if (cd) { if (!cooldownLogged) { log(`cooldown until ${Q.cooldown_until} — no new villages`); cooldownLogged = true; } return; }
@@ -460,6 +486,7 @@ async function main() {
   writeFileSync(PIDF, String(process.pid));
 
   Q = loadQueue();
+  delete Q.network_offline;
   for (const v of Q.villages) { if (v.status === 'running') { v.status = 'pending'; delete v.pid; } delete v.external; }
   Q.target_workers = +arg('workers', 0) || Q.target_workers || 4;
   saveQueue();
