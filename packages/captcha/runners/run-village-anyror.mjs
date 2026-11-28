@@ -48,9 +48,12 @@ import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, renameSync, appendFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { applyCleanFormat, PDF_OPTS } from '../../anyror/format.mjs';
 import { surveyToken, placeId } from '../../core/identity.mjs';
 import { REPO } from '../../core/repo-root.mjs';
+
+const isMain = !!process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 const ROOT = REPO;
 const OUT = join(ROOT, 'output');
@@ -67,6 +70,8 @@ const DIST = arg('district', '15'), TAL = arg('taluka', '03'), VIL = arg('villag
 const NAME = arg('name', 'Bhalej');
 const MAX = Math.max(0, +arg('max', 300) || 0);
 const FROM = Math.max(0, +arg('from', 0) || 0);
+const CDP_URL = arg('cdp', process.env.ANYROR_CDP_URL || '');
+const LANES = Math.max(1, +arg('lanes', 1) || 1);
 const MODE = (() => {
   const m = arg('mode', process.env.ANYROR_MODE || 'fetch');
   if (m !== 'fetch' && m !== 'nav') throw new Error(`invalid --mode=${m} (expected fetch or nav)`);
@@ -119,7 +124,7 @@ function surveyLog(s, status, elapsedMs, note = '') {
   appendFileSync(SURVEY_LOG, [ts(), JSON.stringify(s.raw), s.token, status, `${(elapsedMs / 1000).toFixed(1)}s`, note].join('\t') + '\n');
 }
 
-if (flag('status')) {
+if (isMain && flag('status')) {
   if (!existsSync(STATE)) { log(`no state yet: ${STATE}`); process.exit(0); }
   const st = JSON.parse(readFileSync(STATE, 'utf8'));
   log(JSON.stringify(summarize(st)));
@@ -197,24 +202,28 @@ function startSolver() {
     env: { ...process.env, OMP_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1', MKL_NUM_THREADS: '1' },
   });
   const pending = [];
-  createInterface({ input: py.stdout }).on('line', (l) => pending.shift()?.(l));
-  py.on('exit', (c) => { while (pending.length) pending.shift()(`ERR\tsolver exited ${c}`); });
-  solveFn = (b64) => Promise.race([
-    new Promise((res) => { pending.push(res); py.stdin.write(`b64:${b64}\n`); }),
-    new Promise((res) => setTimeout(() => res('ERR\ttimeout'), 25000)),
-  ]).then(parseSolve);
+  const settleNext = (line) => {
+    const entry = pending.shift();
+    if (entry && !entry.done) { entry.done = true; entry.res(line); }
+  };
+  createInterface({ input: py.stdout }).on('line', settleNext);
+  py.on('exit', (c) => { while (pending.length) settleNext(`ERR\tsolver exited ${c}`); });
+  solveFn = (b64) => new Promise((res) => {
+    const entry = { done: false, res };
+    const timer = setTimeout(() => {
+      if (!entry.done) { entry.done = true; res('ERR\ttimeout'); }
+    }, 25000);
+    pending.push({
+      done: false,
+      res: (line) => { clearTimeout(timer); if (!entry.done) { entry.done = true; res(line); } },
+    });
+    py.stdin.write(`b64:${b64}\n`);
+  }).then(parseSolve);
   return solveFn;
 }
 
-let ctx = null, page = null, lastDialog = '';
+let cdpBrowser = null, ownedBrowser = null, persistentCtx = null;
 let blockedBogusReqs = 0;
-// Did the last accepted submit reach the detail page through a 302 from the btnGo POST? Only then
-// is the history entry before the detail page a form-render postback (safe to re-POST) rather than
-// the submit itself.
-let lastSubmitRedirected = false;
-// Was the document now on screen rendered by a btnGo POST (a rejected or answered submit)? Never
-// submit from such a page: it would become the history entry Back + reload re-POSTs.
-let docFromGo = false, submitFromGo = false;
 const isGo = (r) => r.method() === 'POST' && /ContentPlaceHolder1(%24|\$)btnGo=/.test(r.postData() || '');
 const BOGUS_ASSET_RE = /\/LandRecordRural\.aspx\/(?:js|css|img|assets)\//i;
 async function installRoutes(target) {
@@ -230,49 +239,34 @@ async function installRoutes(target) {
     return route.fulfill({ status: 200, contentType, body: '' });
   });
 }
-async function browser() {
-  if (page) return page;
-  // Headed (the WAF fingerprints headless), own persistent profile — the same one run-anyror-auto uses.
-  ctx = await chromium.launchPersistentContext(resolve(ROOT, arg('profile', '.chrome-profile-anyror-auto')), {
-    channel: 'chrome', headless: false, viewport: null,
-    args: ['--window-size=1400,1000', '--window-position=0,0', '--no-first-run',
-      '--no-default-browser-check', '--disable-session-crashed-bubble',
-      // env ANYROR_CHROME_ARGS: extra space-separated Chrome flags (district-run.mjs sets low-overhead ones). Unset: none.
-      ...(process.env.ANYROR_CHROME_ARGS || '').split(/\s+/).filter(Boolean)],
-  });
-  await installRoutes(ctx);
-  page = ctx.pages()[0] || (await ctx.newPage());
-  page.on('dialog', async (d) => { lastDialog = d.message(); await d.dismiss().catch(() => {}); });
-  page.on('request', (r) => {
-    try { if (!r.isNavigationRequest() || r.frame() !== page.mainFrame()) return; } catch { return; }
-    const from = r.redirectedFrom();
-    docFromGo = isGo(r);
-    if (from && DETAIL_RE.test(r.url()) && isGo(from)) lastSubmitRedirected = true;
-  });
-  return page;
-}
-async function shutdown(code) {
-  try { await pdfQueue?.drain(); } catch { /* logged per job */ }
-  try { py?.stdin.end(); } catch { /* gone */ }
-  try { solverSock?.end(); } catch { /* gone */ }
-  if (pdfCtx && pdfCtx !== ctx) await pdfCtx.close().catch(() => {});
-  if (ctx) await ctx.close().catch(() => {});
-  process.exit(code);
+const chromeLaunchArgs = () => ['--window-size=1400,1000', '--window-position=0,0', '--no-first-run',
+  '--no-default-browser-check', '--disable-session-crashed-bubble',
+  // env ANYROR_CHROME_ARGS: extra space-separated Chrome flags (district-run.mjs sets low-overhead ones). Unset: none.
+  ...(process.env.ANYROR_CHROME_ARGS || '').split(/\s+/).filter(Boolean)];
+
+async function getSharedBrowser() {
+  if (CDP_URL) {
+    if (!cdpBrowser) cdpBrowser = await chromium.connectOverCDP(CDP_URL);
+    return { mode: 'cdp', browser: cdpBrowser, persistentCtx: null };
+  }
+  if (LANES > 1) {
+    if (!ownedBrowser) ownedBrowser = await chromium.launch({ channel: 'chrome', headless: false, args: chromeLaunchArgs() });
+    return { mode: 'launch', browser: ownedBrowser, persistentCtx: null };
+  }
+  if (!persistentCtx) {
+    persistentCtx = await chromium.launchPersistentContext(resolve(ROOT, arg('profile', '.chrome-profile-anyror-auto')), {
+      channel: 'chrome', headless: false, viewport: null, args: chromeLaunchArgs(),
+    });
+  }
+  return { mode: 'persistent', browser: null, persistentCtx };
 }
 
-const retryEval = async (fn) => { try { return await fn(); } catch { await page.waitForTimeout(800); return fn(); } };
-const jitter = (ms) => page.waitForTimeout(ms + Math.floor(Math.random() * ms * 0.5));
-/** The human floor after every page change: 300–600 ms. */
-const settle = () => page.waitForTimeout(300 + Math.floor(Math.random() * 300));
-const isBlocked = () => page.evaluate(
-  () => /blocked|fortiweb|attack|denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 400)),
-).catch(() => false);
-const isBlockedHtml = (html) => {
+export const isBlockedHtml = (html) => {
   const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '';
   const body = (html.match(/<body[^>]*>([\s\S]*)/i) || [, html])[1].replace(/<[^>]+>/g, ' ').slice(0, 600);
   return /blocked|fortiweb|attack|denied/i.test(`${title} ${body}`);
 };
-const extractAlertFromHtml = (html) => {
+export const extractAlertFromHtml = (html) => {
   const scripts = html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi);
   for (const sm of scripts) {
     const m = sm[1].match(/\balert\s*\(\s*(['"])((?:\\.|(?!\1)[\s\S])*?)\1\s*\)/);
@@ -286,66 +280,13 @@ const extractAlertFromHtml = (html) => {
 };
 const blockedError = () => Object.assign(new Error('WAF block page'), { blocked: true });
 
-/**
- * Run `action`, which triggers a full-page postback, and wait for the new document: main-frame
- * navigation committed, DOM loaded, then `cond` true in it. Then the human floor.
- */
-async function postback(action, cond, condArg) {
-  const nav = page.waitForEvent('framenavigated', { predicate: (f) => f === page.mainFrame(), timeout: 45000 })
-    .then(() => page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {})).then(() => true, () => false);
-  await action().catch(() => {});        // a postback can destroy the context mid-evaluate
-  const navigated = await nav;
-  if (await isBlocked()) throw blockedError();
-  // No new document: `cond` (which needs one) cannot come true — fail now rather than wait 30 s more.
-  if (!navigated) throw new Error('postback: no navigation within 45 s');
-  // One retry only for a context destroyed mid-wait; a timeout means the condition never came.
-  if (cond) await page.waitForFunction(cond, condArg, { timeout: 30000 }).catch(async (e) => {
-    if (/timeout/i.test(e.message)) throw e;
-    await page.waitForTimeout(500);
-    await page.waitForFunction(cond, condArg, { timeout: 30000 });
-  });
-  await settle();
-}
-
 const SEL = {
   type: '#ContentPlaceHolder1_drpLandRecord', district: '#ContentPlaceHolder1_ddlDistrict',
   taluka: '#ContentPlaceHolder1_ddlTaluka', village: '#ContentPlaceHolder1_ddlVillage', survey: '#ContentPlaceHolder1_ddlSurveyNo',
 };
 const valueIs = ([sel, v, next]) => document.querySelector(sel)?.value === v && (!next || document.querySelector(next)?.options.length > 1);
-
-/** record type → district → taluka → village, from a fresh GET. Returns the Gujarati names of the selected places. */
-async function cascadeToVillage() {
-  await browser();
-  const go = () => page.goto(ANYROR_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await go().catch(async (e) => {
-    // A navigation still landing (e.g. an error page after a failed Back) interrupts goto: let it land, go again.
-    if (!/interrupted by another navigation/i.test(e.message)) throw e;
-    await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-    await go();
-  });
-  if (await isBlocked()) throw blockedError();
-  await settle();
-  for (const [sel, v, next] of [[SEL.type, LAND, SEL.district], [SEL.district, DIST, SEL.taluka], [SEL.taluka, TAL, SEL.village], [SEL.village, VIL, SEL.survey]]) {
-    if (await page.evaluate(valueIs, [sel, v, next]).catch(() => false)) continue;   // already there (no change event would fire)
-    await postback(() => page.selectOption(sel, v), valueIs, [sel, v, next]);
-  }
-  formStats.cascade++;
-  return retryEval(() => page.evaluate(() => {
-    const t = (sel) => (document.querySelector(sel)?.selectedOptions?.[0]?.textContent || '').replace(/~~/g, '').trim();
-    return { district: t('#ContentPlaceHolder1_ddlDistrict'), taluka: t('#ContentPlaceHolder1_ddlTaluka'), village: t('#ContentPlaceHolder1_ddlVillage') };
-  }));
-}
-
-/** Every survey option, value + text verbatim. The placeholder ("પસંદ કરો", value -1/0/'') is dropped. */
-const readSurveyOptions = () => retryEval(() => page.$$eval('#ContentPlaceHolder1_ddlSurveyNo option', (os) => os
-  .map((o) => ({ value: o.value, raw: o.textContent }))
-  .filter((o) => o.value && o.value !== '-1' && o.value !== '0' && !/પસંદ|select/i.test(o.raw))));
-
-// ---------------------------------------------------------------------------- form state across surveys
-const formStats = { reuse: 0, back: 0, reload: 0, refresh: 0, cascade: 0 };
-const usedCaptchas = new Set();          // every captcha image we have already submitted an answer for
-let needFresh = true;                    // set after any error: the next survey starts from a fresh cascade
-let formState = null;                    // cached form state (fields, action, options, captchaB64) for fetch mode
+const SUBMIT_TIMEOUT = 90000;            // btnGo POST → its response (a 302 or the form)
+const DETAIL_TIMEOUT = 150000;           // 302 → the detail page committed (normal: ~21 s)
 
 function parseFormInBrowser(html, baseUrl, prevToolkitHidden) {
   const doc = html ? new DOMParser().parseFromString(html, 'text/html') : document;
@@ -394,141 +335,374 @@ const formStateValid = (fs) => Boolean(fs?.ok
   && fs.places?.type === LAND && fs.places?.district === DIST && fs.places?.taluka === TAL && fs.places?.village === VIL
   && fs.options?.length > 0 && fs.captchaB64);
 
-async function syncFormStateFromDom() {
-  const baseUrl = page.url();
-  const prevTk = formState?.fields?.ContentPlaceHolder1_ToolkitScriptManager1_HiddenField || '';
-  formState = await retryEval(() => page.evaluate(
-    ({ src, b, tk }) => (0, eval)('(' + src + ')')(null, b, tk),
-    { src: parseFormInBrowser.toString(), b: baseUrl, tk: prevTk },
-  ));
-  return formState;
-}
+function createLane(id, formStats) {
+  let ctx = null, page = null, ownsCtx = false, lastDialog = '';
+  let lastSubmitRedirected = false, docFromGo = false, submitFromGo = false;
+  const usedCaptchas = new Set();
+  let needFresh = true, formState = null;
 
-async function syncFormStateFromHtml(html, baseUrl) {
-  const prevTk = formState?.fields?.ContentPlaceHolder1_ToolkitScriptManager1_HiddenField || '';
-  formState = await page.evaluate(
-    ({ src, h, b, tk }) => (0, eval)('(' + src + ')')(h, b, tk),
-    { src: parseFormInBrowser.toString(), h: html, b: baseUrl, tk: prevTk },
-  );
-  return formState;
-}
-
-async function browserFetchPost(actionUrl, paramsObj, timeoutMs) {
-  const res = await page.evaluate(async ({ url, entries, ms }) => {
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), ms);
-    try {
-      const body = new URLSearchParams(entries).toString();
-      const r = await fetch(url, {
-        method: 'POST',
-        credentials: 'same-origin',
-        redirect: 'follow',
-        signal: ctrl.signal,
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body,
-      });
-      return { ok: true, status: r.status, url: r.url, html: await r.text() };
-    } catch (e) {
-      return { ok: false, error: e.name === 'AbortError' ? `fetch timeout after ${ms / 1000} s` : e.message };
-    } finally {
-      clearTimeout(tid);
+  async function ensurePage() {
+    if (page) return page;
+    const sb = await getSharedBrowser();
+    if (sb.persistentCtx) {
+      ctx = sb.persistentCtx;
+      ownsCtx = false;
+      await installRoutes(ctx);
+      page = ctx.pages()[0] || (await ctx.newPage());
+    } else {
+      // Isolated BrowserContext per lane/worker -> completely separate ASP.NET_SessionId cookie jar.
+      ctx = await sb.browser.newContext({ viewport: { width: 1280, height: 800 } });
+      ownsCtx = true;
+      await installRoutes(ctx);
+      page = await ctx.newPage();
     }
-  }, { url: actionUrl, entries: Object.entries(paramsObj), ms: timeoutMs });
-  if (!res.ok) throw new Error(res.error);
-  if (isBlockedHtml(res.html)) throw blockedError();
-  return res;
-}
-
-async function fetchRefreshCaptcha() {
-  if (!formStateValid(formState)) return false;
-  const params = { ...formState.fields, __EVENTTARGET: 'ctl00$ContentPlaceHolder1$lb_refresh_1', __EVENTARGUMENT: '' };
-  params[formState.captchaField] = '';
-  const r = await browserFetchPost(formState.action, params, 45000);
-  await syncFormStateFromHtml(r.html, r.url || formState.action);
-  return formStateValid(formState) && !usedCaptchas.has(formState.captchaB64);
-}
-
-const captchaB64 = () => page.evaluate(() => {
-  const img = document.querySelector('#ContentPlaceHolder1_i_captcha_1') || document.querySelector('img[src*="captcha" i]');
-  const m = (img?.src || '').match(/^data:image\/\w+;base64,(.+)$/);
-  return m ? m[1] : '';
-}).catch(() => '');
-
-/** Is the page the form, with our three places selected, a populated survey dropdown and a captcha nobody answered yet? */
-async function formReady() {
-  if (!FORM_RE.test(page.url())) return false;
-  const ok = await page.evaluate(([S, L, d, t, v]) => {
-    const val = (s) => document.querySelector(s)?.value;
-    return val(S.type) === L && val(S.district) === d && val(S.taluka) === t && val(S.village) === v
-      && document.querySelector(S.survey)?.options.length > 1 && !!document.getElementById('ContentPlaceHolder1_btnGo');
-  }, [SEL, LAND, DIST, TAL, VIL]).catch(() => false);
-  if (!ok) return false;
-  const b64 = await captchaB64();
-  return b64 ? (usedCaptchas.has(b64) ? 'stale' : true) : false;
-}
-
-/**
- * Get the page to a ready form as cheaply as possible:
- *   form already ready (first survey after the cascade, a dry run) → nothing;
- *   on the detail page → Back; the no-store form entry gives ERR_CACHE_MISS, so reload it, which
- *     re-POSTs the postback that rendered it → one request, cascade intact, new captcha;
- *   on the form with an answered captcha → the site's own refresh postback;
- *   anything else → fresh goto + full cascade.
- * Returns how it got there (logged per survey).
- */
-async function ensureForm() {
-  await browser();
-  if (MODE === 'fetch') {
-    if (needFresh) { await cascadeToVillage(); await syncFormStateFromDom(); needFresh = false; return 'cascade'; }
-    if (formStateValid(formState)) {
-      if (!usedCaptchas.has(formState.captchaB64)) { formStats.reuse++; return 'reuse'; }
-      if (await fetchRefreshCaptcha()) { formStats.refresh++; return 'refresh'; }
-    }
-    await cascadeToVillage();
-    await syncFormStateFromDom();
-    needFresh = false;
-    return 'cascade';
+    page.on('dialog', async (d) => { lastDialog = d.message(); await d.dismiss().catch(() => {}); });
+    page.on('request', (r) => {
+      try { if (!r.isNavigationRequest() || r.frame() !== page.mainFrame()) return; } catch { return; }
+      const from = r.redirectedFrom();
+      docFromGo = isGo(r);
+      if (from && DETAIL_RE.test(r.url()) && isGo(from)) lastSubmitRedirected = true;
+    });
+    return page;
   }
-  if (needFresh) { await cascadeToVillage(); needFresh = false; return 'cascade'; }
-  let r = await formReady();
-  if (r === true && docFromGo) r = 'stale';
-  if (r === true) { formStats.reuse++; return 'reuse'; }
-  if (DETAIL_RE.test(page.url()) && lastSubmitRedirected && !submitFromGo) {
-    // Back is served from the HTTP cache only; the form is no-store, so it fails with ERR_CACHE_MISS
-    // (no request is sent) and Chrome's error page commits a moment later — wait for that.
-    await page.goBack({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-    await page.waitForURL((u) => !DETAIL_RE.test(u.href), { timeout: 10000 }).catch(() => {});
-    await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+
+  const retryEval = async (fn) => { try { return await fn(); } catch { await page.waitForTimeout(800); return fn(); } };
+  const jitter = (ms) => page.waitForTimeout(ms + Math.floor(Math.random() * ms * 0.5));
+  const settle = () => page.waitForTimeout(300 + Math.floor(Math.random() * 300));
+  const waitMs = (ms) => page ? page.waitForTimeout(ms) : new Promise((r) => setTimeout(r, ms));
+  const isBlocked = () => page ? page.evaluate(
+    () => /blocked|fortiweb|attack|denied/i.test(document.title + ' ' + (document.body?.innerText || '').slice(0, 400)),
+  ).catch(() => false) : Promise.resolve(false);
+
+  async function postback(action, cond, condArg) {
+    const nav = page.waitForEvent('framenavigated', { predicate: (f) => f === page.mainFrame(), timeout: 45000 })
+      .then(() => page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {})).then(() => true, () => false);
+    await action().catch(() => {});
+    const navigated = await nav;
     if (await isBlocked()) throw blockedError();
-    r = await formReady();
-    if (r === true) { await settle(); formStats.back++; return 'back'; }
-    if (/^chrome-error:/.test(page.url())) {
-      // Reloading the error page re-POSTs the postback that rendered the form (no prompt: Playwright
-      // starts Chrome with --disable-prompt-on-repost). That entry is never a btnGo POST: a submit is
-      // only made from a page a postback rendered (see docFromGo), and the 302 replaced the submit.
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+    if (!navigated) throw new Error('postback: no navigation within 45 s');
+    if (cond) await page.waitForFunction(cond, condArg, { timeout: 30000 }).catch(async (e) => {
+      if (/timeout/i.test(e.message)) throw e;
+      await page.waitForTimeout(500);
+      await page.waitForFunction(cond, condArg, { timeout: 30000 });
+    });
+    await settle();
+  }
+
+  async function cascadeToVillage() {
+    await ensurePage();
+    const go = () => page.goto(ANYROR_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await go().catch(async (e) => {
+      if (!/interrupted by another navigation/i.test(e.message)) throw e;
+      await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+      await go();
+    });
+    if (await isBlocked()) throw blockedError();
+    await settle();
+    for (const [sel, v, next] of [[SEL.type, LAND, SEL.district], [SEL.district, DIST, SEL.taluka], [SEL.taluka, TAL, SEL.village], [SEL.village, VIL, SEL.survey]]) {
+      if (await page.evaluate(valueIs, [sel, v, next]).catch(() => false)) continue;
+      await postback(() => page.selectOption(sel, v), valueIs, [sel, v, next]);
+    }
+    formStats.cascade++;
+    return retryEval(() => page.evaluate(() => {
+      const t = (sel) => (document.querySelector(sel)?.selectedOptions?.[0]?.textContent || '').replace(/~~/g, '').trim();
+      return { district: t('#ContentPlaceHolder1_ddlDistrict'), taluka: t('#ContentPlaceHolder1_ddlTaluka'), village: t('#ContentPlaceHolder1_ddlVillage') };
+    }));
+  }
+
+  const readSurveyOptions = () => retryEval(() => page.$$eval('#ContentPlaceHolder1_ddlSurveyNo option', (os) => os
+    .map((o) => ({ value: o.value, raw: o.textContent }))
+    .filter((o) => o.value && o.value !== '-1' && o.value !== '0' && !/પસંદ|select/i.test(o.raw))));
+
+  const captchaB64 = () => page.evaluate(() => {
+    const img = document.querySelector('#ContentPlaceHolder1_i_captcha_1') || document.querySelector('img[src*="captcha" i]');
+    const m = (img?.src || '').match(/^data:image\/\w+;base64,(.+)$/);
+    return m ? m[1] : '';
+  }).catch(() => '');
+
+  async function formReady() {
+    if (!FORM_RE.test(page.url())) return false;
+    const ok = await page.evaluate(([S, L, d, t, v]) => {
+      const val = (s) => document.querySelector(s)?.value;
+      return val(S.type) === L && val(S.district) === d && val(S.taluka) === t && val(S.village) === v
+        && document.querySelector(S.survey)?.options.length > 1 && !!document.getElementById('ContentPlaceHolder1_btnGo');
+    }, [SEL, LAND, DIST, TAL, VIL]).catch(() => false);
+    if (!ok) return false;
+    const b64 = await captchaB64();
+    return b64 ? (usedCaptchas.has(b64) ? 'stale' : true) : false;
+  }
+
+  async function syncFormStateFromDom() {
+    const baseUrl = page.url();
+    const prevTk = formState?.fields?.ContentPlaceHolder1_ToolkitScriptManager1_HiddenField || '';
+    formState = await retryEval(() => page.evaluate(
+      ({ src, b, tk }) => (0, eval)('(' + src + ')')(null, b, tk),
+      { src: parseFormInBrowser.toString(), b: baseUrl, tk: prevTk },
+    ));
+    return formState;
+  }
+
+  async function syncFormStateFromHtml(html, baseUrl) {
+    const prevTk = formState?.fields?.ContentPlaceHolder1_ToolkitScriptManager1_HiddenField || '';
+    formState = await page.evaluate(
+      ({ src, h, b, tk }) => (0, eval)('(' + src + ')')(h, b, tk),
+      { src: parseFormInBrowser.toString(), h: html, b: baseUrl, tk: prevTk },
+    );
+    return formState;
+  }
+
+  async function browserFetchPost(actionUrl, paramsObj, timeoutMs) {
+    const res = await page.evaluate(async ({ url, entries, ms }) => {
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), ms);
+      try {
+        const body = new URLSearchParams(entries).toString();
+        const r = await fetch(url, {
+          method: 'POST',
+          credentials: 'same-origin',
+          redirect: 'follow',
+          signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body,
+        });
+        return { ok: true, status: r.status, url: r.url, html: await r.text() };
+      } catch (e) {
+        return { ok: false, error: e.name === 'AbortError' ? `fetch timeout after ${ms / 1000} s` : e.message };
+      } finally {
+        clearTimeout(tid);
+      }
+    }, { url: actionUrl, entries: Object.entries(paramsObj), ms: timeoutMs });
+    if (!res.ok) throw new Error(res.error);
+    if (isBlockedHtml(res.html)) throw blockedError();
+    return res;
+  }
+
+  async function fetchRefreshCaptcha() {
+    if (!formStateValid(formState)) return false;
+    const params = { ...formState.fields, __EVENTTARGET: 'ctl00$ContentPlaceHolder1$lb_refresh_1', __EVENTARGUMENT: '' };
+    params[formState.captchaField] = '';
+    const r = await browserFetchPost(formState.action, params, 45000);
+    await syncFormStateFromHtml(r.html, r.url || formState.action);
+    return formStateValid(formState) && !usedCaptchas.has(formState.captchaB64);
+  }
+
+  async function refreshCaptcha() {
+    const before = await captchaB64();
+    await postback(
+      () => page.evaluate(() => { try { __doPostBack('ctl00$ContentPlaceHolder1$lb_refresh_1', ''); } catch { /* not on this page */ } }),
+      (b) => { const m = (document.querySelector('#ContentPlaceHolder1_i_captcha_1')?.src || '').match(/^data:image\/\w+;base64,(.+)$/); return !!m && m[1] !== b; },
+      before,
+    );
+  }
+
+  async function ensureForm() {
+    await ensurePage();
+    if (MODE === 'fetch') {
+      if (needFresh) { await cascadeToVillage(); await syncFormStateFromDom(); needFresh = false; return 'cascade'; }
+      if (formStateValid(formState)) {
+        if (!usedCaptchas.has(formState.captchaB64)) { formStats.reuse++; return 'reuse'; }
+        if (await fetchRefreshCaptcha()) { formStats.refresh++; return 'refresh'; }
+      }
+      await cascadeToVillage();
+      await syncFormStateFromDom();
+      needFresh = false;
+      return 'cascade';
+    }
+    if (needFresh) { await cascadeToVillage(); needFresh = false; return 'cascade'; }
+    let r = await formReady();
+    if (r === true && docFromGo) r = 'stale';
+    if (r === true) { formStats.reuse++; return 'reuse'; }
+    if (DETAIL_RE.test(page.url()) && lastSubmitRedirected && !submitFromGo) {
+      await page.goBack({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      await page.waitForURL((u) => !DETAIL_RE.test(u.href), { timeout: 10000 }).catch(() => {});
+      await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
       if (await isBlocked()) throw blockedError();
       r = await formReady();
-      if (r === true) { await settle(); formStats.reload++; return 'reload'; }
+      if (r === true) { await settle(); formStats.back++; return 'back'; }
+      if (/^chrome-error:/.test(page.url())) {
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+        if (await isBlocked()) throw blockedError();
+        r = await formReady();
+        if (r === true) { await settle(); formStats.reload++; return 'reload'; }
+      }
+    }
+    if (r === 'stale') {
+      try {
+        await refreshCaptcha();
+        if ((await formReady()) === true) { formStats.refresh++; return 'refresh'; }
+      } catch (e) { if (e.blocked) throw e; }
+    }
+    await cascadeToVillage();
+    return 'cascade';
+  }
+
+  const prefix = LANES > 1 ? `[L${id + 1}] ` : '';
+
+  async function selectSurvey(s, how) {
+    const opts = MODE === 'fetch' && formStateValid(formState) ? formState.options : await readSurveyOptions();
+    let o = findOption(opts, s);
+    if (!o && how !== 'cascade') {
+      log(`${prefix}    not in the carried-over dropdown — fresh cascade to confirm`);
+      await cascadeToVillage();
+      if (MODE === 'fetch') await syncFormStateFromDom();
+      how = 'cascade';
+      o = findOption(MODE === 'fetch' ? formState.options : await readSurveyOptions(), s);
+    }
+    if (!o) throw Object.assign(new Error('survey no longer in the dropdown'), { permanent: true });
+    if (MODE !== 'fetch') await page.selectOption(SEL.survey, o.value);
+    return { how, value: o.value };
+  }
+
+  async function submitOutcome(navCount) {
+    const t0 = Date.now();
+    let formAt = 0, wake = null;
+    const signal = () => { if (wake) { const w = wake; wake = null; w(); } };
+    const onNav = (f) => { if (f === page.mainFrame()) signal(); };
+    const onDom = () => signal();
+    const onDlg = () => signal();
+    page.on('framenavigated', onNav);
+    page.on('domcontentloaded', onDom);
+    page.on('dialog', onDlg);
+    try {
+      for (;;) {
+        if (DETAIL_RE.test(page.url())) {
+          await page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {});
+          return true;
+        }
+        if (lastSubmitRedirected) {
+          const elapsed = Date.now() - t0;
+          if (elapsed > DETAIL_TIMEOUT) throw new Error(`captcha accepted (302) but the detail page did not load in ${DETAIL_TIMEOUT / 1000} s`);
+          await new Promise((res) => { wake = res; setTimeout(signal, Math.min(500, Math.max(50, DETAIL_TIMEOUT - elapsed))); });
+          continue;
+        }
+        const landed = navCount() > 0 && await page.evaluate(() => document.readyState !== 'loading').catch(() => false);
+        if (landed || (navCount() === 0 && lastDialog)) {
+          formAt ||= Date.now();
+          if ((lastDialog && Date.now() - formAt > 600) || Date.now() - formAt > 3000) return false;
+        } else if (Date.now() - t0 > SUBMIT_TIMEOUT) {
+          throw new Error(`no response to the submit in ${SUBMIT_TIMEOUT / 1000} s`);
+        }
+        const waitMs = formAt ? (lastDialog ? 150 : 500) : 500;
+        await new Promise((res) => { wake = res; setTimeout(signal, waitMs); });
+      }
+    } finally {
+      page.off('framenavigated', onNav);
+      page.off('domcontentloaded', onDom);
+      page.off('dialog', onDlg);
     }
   }
-  if (r === 'stale') {
-    try {
-      await refreshCaptcha();
-      if ((await formReady()) === true) { formStats.refresh++; return 'refresh'; }
-    } catch (e) { if (e.blocked) throw e; }   // otherwise: start over with a cascade
+
+  async function solveAndSubmitFetch(value) {
+    const solve = startSolver();
+    const tries = [];
+    for (let t = 1; t <= MAX_CAPTCHA_TRIES; t++) {
+      if (!formStateValid(formState)) {
+        if (!(await fetchRefreshCaptcha())) throw new Error('form state invalid before submit');
+      }
+      const b64 = formState.captchaB64;
+      if (!b64) throw new Error('no captcha image on page');
+      const { text, conf } = await solve(b64);
+      tries.push(`${text}@${conf.toFixed(2)}`);
+      log(`${prefix}    captcha try ${t}: ${text} (conf ${conf.toFixed(3)})`);
+      if (DRY) return { ok: false, dry: true, tries };
+
+      usedCaptchas.add(b64);
+      if (usedCaptchas.size > 20) usedCaptchas.delete(usedCaptchas.values().next().value);
+
+      const params = { ...formState.fields };
+      params.__EVENTTARGET = '';
+      params.__EVENTARGUMENT = '';
+      const surveyField = Object.keys(params).find((k) => k.endsWith('$ddlSurveyNo')) || 'ctl00$ContentPlaceHolder1$ddlSurveyNo';
+      params[surveyField] = value;
+      params[formState.captchaField] = text;
+      params[formState.goName] = formState.goValue;
+
+      const r = await browserFetchPost(formState.action, params, DETAIL_TIMEOUT);
+      if (DETAIL_RE.test(r.url) && r.html.includes('ContentPlaceHolder1_lblSurveyNo')) {
+        log(`${prefix}    → accepted`);
+        return { ok: true, tries, html: r.html };
+      }
+      const dlg = extractAlertFromHtml(r.html);
+      log(`${prefix}    → rejected${dlg ? ` ("${dlg.split('\n')[0].slice(0, 70)}")` : ' (no alert)'}`);
+      if (dlg && ANSWER_DIALOG.test(dlg)) return { ok: false, answered: dlg.replace(/\s+/g, ' ').trim().slice(0, 200), tries };
+      await syncFormStateFromHtml(r.html, r.url || formState.action);
+      if (!formStateValid(formState) || usedCaptchas.has(formState.captchaB64)) {
+        await jitter(1200);
+        if (!(await fetchRefreshCaptcha())) throw new Error('captcha refresh failed after rejection');
+      } else {
+        await jitter(1200);
+      }
+    }
+    return { ok: false, tries };
   }
-  await cascadeToVillage();
-  return 'cascade';
+
+  async function solveAndSubmit(value) {
+    if (MODE === 'fetch') return solveAndSubmitFetch(value);
+    const solve = startSolver();
+    const tries = [];
+    for (let t = 1; t <= MAX_CAPTCHA_TRIES; t++) {
+      const b64 = await captchaB64();
+      if (!b64) throw new Error('no captcha image on page');
+      const { text, conf } = await solve(b64);
+      tries.push(`${text}@${conf.toFixed(2)}`);
+      log(`${prefix}    captcha try ${t}: ${text} (conf ${conf.toFixed(3)})`);
+      if (DRY) return { ok: false, dry: true, tries };
+
+      lastDialog = '';
+      lastSubmitRedirected = false;
+      submitFromGo = docFromGo;
+      if (await page.$eval(SEL.survey, (e) => e.value).catch(() => '') !== value) await page.selectOption(SEL.survey, value);
+      await page.fill('#ContentPlaceHolder1_txtCaptcha_1, input[id*="captcha" i][type="text"]', text);
+      await settle();
+      usedCaptchas.add(b64);
+      if (usedCaptchas.size > 20) usedCaptchas.delete(usedCaptchas.values().next().value);
+      let navs = 0;
+      const onNav = (f) => { if (f === page.mainFrame()) navs++; };
+      page.on('framenavigated', onNav);
+      try {
+        await page.click('#ContentPlaceHolder1_btnGo', { noWaitAfter: true, timeout: 20000 });
+        if (await submitOutcome(() => navs)) { log(`${prefix}    → accepted`); return { ok: true, tries }; }
+      } finally { page.off('framenavigated', onNav); }
+      log(`${prefix}    → rejected${lastDialog ? ` ("${lastDialog.split('\n')[0].slice(0, 70)}")` : ' (no alert)'}`);
+      if (lastDialog && ANSWER_DIALOG.test(lastDialog)) return { ok: false, answered: lastDialog.replace(/\s+/g, ' ').trim().slice(0, 200), tries };
+      if (await isBlocked()) throw blockedError();
+      await jitter(1500);
+      await refreshCaptcha();
+    }
+    return { ok: false, tries };
+  }
+
+  async function capture(s, place) {
+    await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+    return renderDetailArtifacts(page, s, place, await page.content());
+  }
+
+  return {
+    id, prefix,
+    ensurePage,
+    isBlocked,
+    cascadeToVillage,
+    readSurveyOptions,
+    syncFormStateFromDom,
+    ensureForm,
+    selectSurvey,
+    solveAndSubmit,
+    capture,
+    settle,
+    jitter,
+    waitMs,
+    markNeedFresh(v = true) { needFresh = v; },
+    async close() { if (ownsCtx && ctx) await ctx.close().catch(() => {}); ctx = page = null; },
+  };
 }
 
 // ---------------------------------------------------------------------------- catalogue
-async function loadCatalog() {
+async function loadCatalog(lane) {
   if (existsSync(CATALOG) && !flag('refresh-catalog')) return JSON.parse(readFileSync(CATALOG, 'utf8'));
   log(`reading the survey dropdown for ${NAME} (${PID}) from the live cascade…`);
-  const names = await cascadeToVillage();
-  needFresh = false;
-  const opts = await readSurveyOptions();
+  const names = await lane.cascadeToVillage();
+  lane.markNeedFresh(false);
+  const opts = await lane.readSurveyOptions();
   if (!opts.length) throw new Error('survey dropdown came back empty');
   const byTok = new Map();
   const options = opts.map((o) => {
@@ -549,7 +723,7 @@ async function loadCatalog() {
     const live = new Set(options.map((o) => o.token));
     log(`  vs app asset ${DIST}_${TAL}_${VIL}.json: ${a.size} tokens there, ${live.size} live, ${[...live].filter((t) => !a.has(t)).length} new, ${[...a].filter((t) => !live.has(t)).length} gone`);
   }
-  await jitter(1500);
+  await lane.jitter(1500);
   return cat;
 }
 
@@ -579,171 +753,6 @@ async function landDbTokens() {
 const findOption = (opts, s) => opts.find((x) => x.value === s.value && x.raw === s.raw)
   || opts.find((x) => x.raw === s.raw)
   || opts.find((x) => surveyToken(x.raw) === s.token);
-
-async function selectSurvey(s, how) {
-  // By value first, but only if that value still carries the same text; then by exact text; then
-  // by token. The site's values have been stable, but a text check costs nothing.
-  const opts = MODE === 'fetch' && formStateValid(formState) ? formState.options : await readSurveyOptions();
-  let o = findOption(opts, s);
-  if (!o && how !== 'cascade') {
-    // The carried-over dropdown may be out of date: confirm against a fresh cascade before calling it gone.
-    log('    not in the carried-over dropdown — fresh cascade to confirm');
-    await cascadeToVillage();
-    if (MODE === 'fetch') await syncFormStateFromDom();
-    how = 'cascade';
-    o = findOption(MODE === 'fetch' ? formState.options : await readSurveyOptions(), s);
-  }
-  if (!o) throw Object.assign(new Error('survey no longer in the dropdown'), { permanent: true });
-  if (MODE !== 'fetch') await page.selectOption(SEL.survey, o.value);
-  return { how, value: o.value };
-}
-
-/** A fresh captcha WITHOUT a reload — the postback keeps the cascade and the ViewState. */
-async function refreshCaptcha() {
-  const before = await captchaB64();
-  await postback(
-    () => page.evaluate(() => { try { __doPostBack('ctl00$ContentPlaceHolder1$lb_refresh_1', ''); } catch (e) { /* not on this page */ } }),
-    (b) => { const m = (document.querySelector('#ContentPlaceHolder1_i_captcha_1')?.src || '').match(/^data:image\/\w+;base64,(.+)$/); return !!m && m[1] !== b; },
-    before,
-  );
-}
-
-/**
- * After the click: the detail page (accepted) or the form again (rejected / answered). Polls the
- * page; nothing here touches the network.
- *
- * Since Nov 2026 the detail page (it now carries a Jantri grid) is served ~21 s after the btnGo
- * 302, and far later when the site is loaded. The 302 to InfoSurveyNoDetail IS the acceptance:
- * once it is seen, wait for the detail page and never treat the wait as a rejection (a captcha
- * refresh posted then would abort the accepted fetch). Throws, instead of returning false, when
- * no answer comes: nothing on the page can change without one.
- */
-const SUBMIT_TIMEOUT = 90000;            // btnGo POST → its response (a 302 or the form)
-const DETAIL_TIMEOUT = 150000;           // 302 → the detail page committed (normal: ~21 s)
-async function submitOutcome(navCount) {
-  const t0 = Date.now();
-  let formAt = 0;
-  let wake = null;
-  const signal = () => { if (wake) { const w = wake; wake = null; w(); } };
-  const onNav = (f) => { if (f === page.mainFrame()) signal(); };
-  const onDom = () => signal();
-  const onDlg = () => signal();
-  page.on('framenavigated', onNav);
-  page.on('domcontentloaded', onDom);
-  page.on('dialog', onDlg);
-  try {
-    for (;;) {
-      if (DETAIL_RE.test(page.url())) {
-        await page.waitForLoadState('domcontentloaded', { timeout: 45000 }).catch(() => {});
-        return true;
-      }
-      if (lastSubmitRedirected) {
-        const elapsed = Date.now() - t0;
-        if (elapsed > DETAIL_TIMEOUT) throw new Error(`captcha accepted (302) but the detail page did not load in ${DETAIL_TIMEOUT / 1000} s`);
-        await new Promise((res) => { wake = res; setTimeout(signal, Math.min(500, Math.max(50, DETAIL_TIMEOUT - elapsed))); });
-        continue;
-      }
-      const landed = navCount() > 0 && await page.evaluate(() => document.readyState !== 'loading').catch(() => false);
-      if (landed || (navCount() === 0 && lastDialog)) {
-        formAt ||= Date.now();
-        // A rejected captcha alerts on load; a JS redirect to the detail page would follow within moments.
-        if ((lastDialog && Date.now() - formAt > 600) || Date.now() - formAt > 3000) return false;
-      } else if (Date.now() - t0 > SUBMIT_TIMEOUT) {
-        throw new Error(`no response to the submit in ${SUBMIT_TIMEOUT / 1000} s`);
-      }
-      const waitMs = formAt ? (lastDialog ? 150 : 500) : 500;
-      await new Promise((res) => { wake = res; setTimeout(signal, waitMs); });
-    }
-  } finally {
-    page.off('framenavigated', onNav);
-    page.off('domcontentloaded', onDom);
-    page.off('dialog', onDlg);
-  }
-}
-
-async function solveAndSubmitFetch(value) {
-  const solve = startSolver();
-  const tries = [];
-  for (let t = 1; t <= MAX_CAPTCHA_TRIES; t++) {
-    if (!formStateValid(formState)) {
-      if (!(await fetchRefreshCaptcha())) throw new Error('form state invalid before submit');
-    }
-    const b64 = formState.captchaB64;
-    if (!b64) throw new Error('no captcha image on page');
-    const { text, conf } = await solve(b64);
-    tries.push(`${text}@${conf.toFixed(2)}`);
-    log(`    captcha try ${t}: ${text} (conf ${conf.toFixed(3)})`);
-    if (DRY) return { ok: false, dry: true, tries };
-
-    usedCaptchas.add(b64);
-    if (usedCaptchas.size > 20) usedCaptchas.delete(usedCaptchas.values().next().value);
-
-    const params = { ...formState.fields };
-    params.__EVENTTARGET = '';
-    params.__EVENTARGUMENT = '';
-    const surveyField = Object.keys(params).find((k) => k.endsWith('$ddlSurveyNo')) || 'ctl00$ContentPlaceHolder1$ddlSurveyNo';
-    params[surveyField] = value;
-    params[formState.captchaField] = text;
-    params[formState.goName] = formState.goValue;
-
-    const r = await browserFetchPost(formState.action, params, DETAIL_TIMEOUT);
-    if (DETAIL_RE.test(r.url) && r.html.includes('ContentPlaceHolder1_lblSurveyNo')) {
-      log('    → accepted');
-      return { ok: true, tries, html: r.html };
-    }
-    const dlg = extractAlertFromHtml(r.html);
-    log(`    → rejected${dlg ? ` ("${dlg.split('\n')[0].slice(0, 70)}")` : ' (no alert)'}`);
-    if (dlg && ANSWER_DIALOG.test(dlg)) return { ok: false, answered: dlg.replace(/\s+/g, ' ').trim().slice(0, 200), tries };
-    await syncFormStateFromHtml(r.html, r.url || formState.action);
-    if (!formStateValid(formState) || usedCaptchas.has(formState.captchaB64)) {
-      await jitter(1200);
-      if (!(await fetchRefreshCaptcha())) throw new Error('captcha refresh failed after rejection');
-    } else {
-      await jitter(1200);
-    }
-  }
-  return { ok: false, tries };
-}
-
-/** Up to MAX_CAPTCHA_TRIES solves, one per page state. `value` is the survey option to submit. */
-async function solveAndSubmit(value) {
-  if (MODE === 'fetch') return solveAndSubmitFetch(value);
-  const solve = startSolver();
-  const tries = [];
-  for (let t = 1; t <= MAX_CAPTCHA_TRIES; t++) {
-    const b64 = await captchaB64();
-    if (!b64) throw new Error('no captcha image on page');
-    const { text, conf } = await solve(b64);
-    tries.push(`${text}@${conf.toFixed(2)}`);
-    log(`    captcha try ${t}: ${text} (conf ${conf.toFixed(3)})`);
-    if (DRY) return { ok: false, dry: true, tries };
-
-    lastDialog = '';
-    lastSubmitRedirected = false;
-    submitFromGo = docFromGo;
-    // A captcha-refresh postback re-renders the form; make sure the survey is still the one chosen.
-    if (await page.$eval(SEL.survey, (e) => e.value).catch(() => '') !== value) await page.selectOption(SEL.survey, value);
-    await page.fill('#ContentPlaceHolder1_txtCaptcha_1, input[id*="captcha" i][type="text"]', text);
-    await settle();
-    usedCaptchas.add(b64);
-    if (usedCaptchas.size > 20) usedCaptchas.delete(usedCaptchas.values().next().value);
-    let navs = 0;
-    const onNav = (f) => { if (f === page.mainFrame()) navs++; };
-    page.on('framenavigated', onNav);
-    try {
-      // noWaitAfter: the postback can outlast Playwright's click timeout, and a click that "succeeded
-      // but timed out waiting for navigation" throws away a real submit.
-      await page.click('#ContentPlaceHolder1_btnGo', { noWaitAfter: true, timeout: 20000 });
-      if (await submitOutcome(() => navs)) { log(`    → accepted`); return { ok: true, tries }; }
-    } finally { page.off('framenavigated', onNav); }
-    log(`    → rejected${lastDialog ? ` ("${lastDialog.split('\n')[0].slice(0, 70)}")` : ' (no alert)'}`);
-    if (lastDialog && ANSWER_DIALOG.test(lastDialog)) return { ok: false, answered: lastDialog.replace(/\s+/g, ' ').trim().slice(0, 200), tries };
-    if (await isBlocked()) throw blockedError();
-    await jitter(1500);
-    await refreshCaptcha();
-  }
-  return { ok: false, tries };
-}
 
 /**
  * The current holders, from the "Ownership Details (ખાતેદારની વિગતો)" grid #grdKhata. Runs in the
@@ -868,9 +877,14 @@ function createPdfQueue(st) {
   let pdfPage = null, currentHtml = '', chain = Promise.resolve();
   async function ensurePdfPage() {
     if (pdfPage) return pdfPage;
-    await browser();
-    pdfCtx = ctx;
-    pdfPage = await ctx.newPage();
+    const sb = await getSharedBrowser();
+    if (sb.browser) {
+      pdfCtx = await sb.browser.newContext({ viewport: { width: 1123, height: 900 } });
+      pdfPage = await pdfCtx.newPage();
+    } else {
+      pdfCtx = sb.persistentCtx;
+      pdfPage = await sb.persistentCtx.newPage();
+    }
     await pdfPage.route('**/*', (route) => {
       const u = new URL(route.request().url());
       if (u.hostname === 'anyror.local') {
@@ -899,9 +913,9 @@ function createPdfQueue(st) {
         delete job.rec.why; delete job.rec.permanent;
         surveyLog(job.s, 'done', job.fetchDoneMs - job.t0, `captcha ${job.tries.join(',')} entries=${c.entries} deeds=${c.deeds} owners=${c.owners} form=${job.how}`);
         saveState(st);
-        log(`  saved → output/${dirToken(job.s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'}, cap=${(capMs / 1000).toFixed(1)}s)`);
+        log(`${job.prefix || ''}  saved → output/${dirToken(job.s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'}, cap=${(capMs / 1000).toFixed(1)}s)`);
       }).catch((e) => {
-        log(`  PDF/JSON ERROR (${job.s.token}): ${e.message.split('\n')[0]}`);
+        log(`${job.prefix || ''}  PDF/JSON ERROR (${job.s.token}): ${e.message.split('\n')[0]}`);
         Object.assign(job.rec, { status: 'failed', why: `local render: ${e.message.split('\n')[0].slice(0, 180)}`, at: ts(), sessions: (job.rec.sessions || 0) + 1 });
         surveyLog(job.s, 'error', Date.now() - job.t0, `local render: ${e.message.split('\n')[0].slice(0, 180)}`);
         saveState(st);
@@ -913,112 +927,145 @@ function createPdfQueue(st) {
   };
 }
 
+async function shutdown(code, lanes = []) {
+  try { await pdfQueue?.drain(); } catch { /* logged per job */ }
+  try { py?.stdin.end(); } catch { /* gone */ }
+  try { solverSock?.end(); } catch { /* gone */ }
+  await Promise.allSettled(lanes.map((l) => l.close()));
+  if (pdfCtx && pdfCtx !== persistentCtx) await pdfCtx.close().catch(() => {});
+  if (persistentCtx) await persistentCtx.close().catch(() => {});
+  if (ownedBrowser) await ownedBrowser.close().catch(() => {});
+  if (cdpBrowser) await cdpBrowser.close().catch(() => {});
+  process.exit(code);
+}
+
 // ---------------------------------------------------------------------------- main
-let exitCode = 0;
-try {
-  const cat = await loadCatalog();
-  const place = {
-    district: arg('district-name', KNOWN[DIST] || cat.names?.district || DIST),
-    taluka: arg('taluka-name', KNOWN[`${DIST}/${TAL}`] || cat.names?.taluka || TAL),
-    village: NAME,
-  };
+async function main() {
+  let exitCode = 0;
+  const formStats = { reuse: 0, back: 0, reload: 0, refresh: 0, cascade: 0 };
+  const lanes = [];
+  try {
+    const lane0 = createLane(0, formStats);
+    lanes.push(lane0);
+    const cat = await loadCatalog(lane0);
+    const place = {
+      district: arg('district-name', KNOWN[DIST] || cat.names?.district || DIST),
+      taluka: arg('taluka-name', KNOWN[`${DIST}/${TAL}`] || cat.names?.taluka || TAL),
+      village: NAME,
+    };
 
-  // State: one entry per distinct token, in catalogue order. New options (a re-read catalogue)
-  // are added as pending; nothing already recorded is overwritten.
-  const st = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8')) : { place_id: PID, name: NAME, surveys: {} };
-  const inDb = await landDbTokens();
-  cat.options.forEach((o, i) => {
-    if (o.duplicate_of !== undefined) return;
-    if (!st.surveys[o.token]) st.surveys[o.token] = { raw: o.raw, value: o.value, pos: i, status: 'pending', sessions: 0 };
-    const s = st.surveys[o.token];
-    if (s.status === 'done' || s.status === 'skipped') return;
-    if (corpusHas(o.token)) Object.assign(s, { status: 'done', via: 'corpus', at: s.at || ts() });
-    else if (inDb.has(o.token)) Object.assign(s, { status: 'skipped', why: 'INTEGRATED already held in land.db', at: ts() });
-  });
-  if (!DRY) saveState(st);
+    const st = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8')) : { place_id: PID, name: NAME, surveys: {} };
+    const inDb = await landDbTokens();
+    cat.options.forEach((o, i) => {
+      if (o.duplicate_of !== undefined) return;
+      if (!st.surveys[o.token]) st.surveys[o.token] = { raw: o.raw, value: o.value, pos: i, status: 'pending', sessions: 0 };
+      const s = st.surveys[o.token];
+      if (s.status === 'done' || s.status === 'skipped') return;
+      if (corpusHas(o.token)) Object.assign(s, { status: 'done', via: 'corpus', at: s.at || ts() });
+      else if (inDb.has(o.token)) Object.assign(s, { status: 'skipped', why: 'INTEGRATED already held in land.db', at: ts() });
+    });
+    if (!DRY) saveState(st);
 
-  const all = Object.entries(st.surveys).map(([token, s]) => ({ token, ...s })).sort((a, b) => a.pos - b.pos)
-    .filter((s) => s.pos >= FROM);
-  const targets = [...all.filter((s) => s.status === 'pending'), ...all.filter(retryable)].slice(0, MAX);
-  const sum = summarize(st);
-  log(`${NAME} ${PID}: ${sum.total} surveys — done ${sum.done}, skipped ${sum.skipped}, failed ${sum.failed}, remaining ${sum.remaining}`);
-  log(`this session: ${targets.length} survey(s)${FROM ? ` from position ${FROM}` : ''}${DRY ? '   [DRY RUN — cascade + solve, never submit]' : ''}`);
-  if (!targets.length) { log('nothing pending.'); await shutdown(0); }
+    const all = Object.entries(st.surveys).map(([token, s]) => ({ token, ...s })).sort((a, b) => a.pos - b.pos)
+      .filter((s) => s.pos >= FROM);
+    const targets = [...all.filter((s) => s.status === 'pending'), ...all.filter(retryable)].slice(0, MAX);
+    const sum = summarize(st);
+    log(`${NAME} ${PID}: ${sum.total} surveys — done ${sum.done}, skipped ${sum.skipped}, failed ${sum.failed}, remaining ${sum.remaining}`);
+    log(`this session: ${targets.length} survey(s)${FROM ? ` from position ${FROM}` : ''}${LANES > 1 ? ` across ${Math.min(LANES, Math.max(1, targets.length))} lanes` : ''} (mode=${MODE})${DRY ? '   [DRY RUN — cascade + solve, never submit]' : ''}`);
+    if (!targets.length) { log('nothing pending.'); await shutdown(0, lanes); }
 
-  pdfQueue = MODE === 'fetch' ? createPdfQueue(st) : null;
-  let consecutiveErrors = 0;
-  for (let i = 0; i < targets.length; i++) {
-    const s = targets[i];
-    const rec = st.surveys[s.token];
-    const t0 = Date.now();
-    let how = '';
-    log(`\n[${i + 1}/${targets.length}] ${s.raw.replace(/~~/g, '').trim()}  (${s.token})`);
-    try {
-      await browser();
-      if (await isBlocked()) throw blockedError();
-      const picked = await selectSurvey(s, await ensureForm());
-      how = picked.how;
-      log(`    form: ${how} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
-      await settle();
-      const tSub = Date.now();
-      const r = await solveAndSubmit(picked.value);
-      const subMs = Date.now() - tSub;
-      if (r.dry) { surveyLog(s, 'dry', Date.now() - t0, `solve ${r.tries.join(',')} form=${how}`); consecutiveErrors = 0; }
-      else if (r.ok && MODE === 'fetch') {
-        log(`    fetched in ${(subMs / 1000).toFixed(1)}s — queued local JSON/PDF`);
-        pdfQueue.enqueue({ s, rec, place, html: r.html, t0, fetchDoneMs: Date.now(), tries: r.tries, how });
-        consecutiveErrors = 0;
-      } else if (r.ok) {
-        const tCap = Date.now();
-        const c = await capture(s, place);
-        const capMs = Date.now() - tCap;
-        Object.assign(rec, { status: 'done', via: 'fetch', at: ts(), elapsed_s: +((Date.now() - t0) / 1000).toFixed(1) });
-        delete rec.why; delete rec.permanent;
-        surveyLog(s, 'done', Date.now() - t0, `captcha ${r.tries.join(',')} entries=${c.entries} deeds=${c.deeds} owners=${c.owners} form=${how}`);
-        log(`  saved → output/${dirToken(s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'}, submit=${(subMs / 1000).toFixed(1)}s, cap=${(capMs / 1000).toFixed(1)}s)`);
-        consecutiveErrors = 0;
-      } else if (r.answered) {
-        // The site answered about the record itself (e.g. no such record) — a fact, not a failure to ask.
-        Object.assign(rec, { status: 'failed', permanent: true, why: `site answered: ${r.answered}`, at: ts(), sessions: (rec.sessions || 0) + 1 });
-        surveyLog(s, 'answered', Date.now() - t0, r.answered);
-        consecutiveErrors = 0;
-      } else {
-        Object.assign(rec, { status: 'failed', why: `captcha rejected ${MAX_CAPTCHA_TRIES}×`, at: ts(), sessions: (rec.sessions || 0) + 1 });
-        surveyLog(s, 'failed', Date.now() - t0, `captcha ${r.tries.join(',')}`);
-        consecutiveErrors++;
+    pdfQueue = MODE === 'fetch' ? createPdfQueue(st) : null;
+    const laneCount = Math.min(LANES, targets.length);
+    for (let k = 1; k < laneCount; k++) lanes.push(createLane(k, formStats));
+
+    let nextIdx = 0, consecutiveErrors = 0, aborted = false;
+    async function runWorkerLane(lane) {
+      if (lane.id > 0) await lane.waitMs(lane.id * (3000 + Math.floor(Math.random() * 2000)));
+      while (!aborted) {
+        const i = nextIdx++;
+        if (i >= targets.length) break;
+        const s = targets[i];
+        const rec = st.surveys[s.token];
+        const t0 = Date.now();
+        let how = '';
+        log(`\n${lane.prefix}[${i + 1}/${targets.length}] ${s.raw.replace(/~~/g, '').trim()}  (${s.token})`);
+        try {
+          await lane.ensurePage();
+          if (await lane.isBlocked()) throw blockedError();
+          const picked = await lane.selectSurvey(s, await lane.ensureForm());
+          how = picked.how;
+          log(`${lane.prefix}    form: ${how} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+          await lane.settle();
+          const tSub = Date.now();
+          const r = await lane.solveAndSubmit(picked.value);
+          const subMs = Date.now() - tSub;
+          if (r.dry) { surveyLog(s, 'dry', Date.now() - t0, `solve ${r.tries.join(',')} form=${how}`); consecutiveErrors = 0; }
+          else if (r.ok && MODE === 'fetch') {
+            log(`${lane.prefix}    fetched in ${(subMs / 1000).toFixed(1)}s — queued local JSON/PDF`);
+            pdfQueue.enqueue({ s, rec, place, html: r.html, t0, fetchDoneMs: Date.now(), tries: r.tries, how, prefix: lane.prefix });
+            consecutiveErrors = 0;
+          } else if (r.ok) {
+            const tCap = Date.now();
+            const c = await lane.capture(s, place);
+            const capMs = Date.now() - tCap;
+            Object.assign(rec, { status: 'done', via: 'fetch', at: ts(), elapsed_s: +((Date.now() - t0) / 1000).toFixed(1) });
+            delete rec.why; delete rec.permanent;
+            surveyLog(s, 'done', Date.now() - t0, `captcha ${r.tries.join(',')} entries=${c.entries} deeds=${c.deeds} owners=${c.owners} form=${how}`);
+            log(`${lane.prefix}  saved → output/${dirToken(s.token)}/  (entries ${c.entries}, deeds ${c.deeds}, owners ${c.owners}, area ${c.area || '—'}, submit=${(subMs / 1000).toFixed(1)}s, cap=${(capMs / 1000).toFixed(1)}s)`);
+            consecutiveErrors = 0;
+          } else if (r.answered) {
+            Object.assign(rec, { status: 'failed', permanent: true, why: `site answered: ${r.answered}`, at: ts(), sessions: (rec.sessions || 0) + 1 });
+            surveyLog(s, 'answered', Date.now() - t0, r.answered);
+            consecutiveErrors = 0;
+          } else {
+            Object.assign(rec, { status: 'failed', why: `captcha rejected ${MAX_CAPTCHA_TRIES}×`, at: ts(), sessions: (rec.sessions || 0) + 1 });
+            surveyLog(s, 'failed', Date.now() - t0, `captcha ${r.tries.join(',')}`);
+            consecutiveErrors++;
+          }
+        } catch (e) {
+          const blocked = e.blocked || (await lane.isBlocked());
+          if (blocked) {
+            surveyLog(s, 'waf-block', Date.now() - t0, 'session aborted');
+            log(`${lane.prefix}WAF BLOCK — stopping the session. Do not retry; wait it out.`);
+            exitCode = 3;
+            aborted = true;
+            break;
+          }
+          lane.markNeedFresh(true);
+          log(`${lane.prefix}  ERROR: ${e.message.split('\n')[0]}`);
+          if (!DRY) Object.assign(rec, { status: 'failed', why: e.message.split('\n')[0].slice(0, 200), at: ts(),
+            sessions: (rec.sessions || 0) + 1, ...(e.permanent ? { permanent: true } : {}) });
+          surveyLog(s, DRY ? 'dry-error' : 'error', Date.now() - t0, e.message.split('\n')[0].slice(0, 200));
+          if (++consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+            log(`${consecutiveErrors} consecutive errors — ending the session (exit 4).`);
+            exitCode = 4;
+            aborted = true;
+            break;
+          }
+        } finally {
+          if (!DRY) saveState(st);
+        }
+        if (!aborted && nextIdx < targets.length && JITTER_MAX > 0) {
+          await lane.waitMs(JITTER_MIN + Math.floor(Math.random() * (JITTER_MAX - JITTER_MIN + 1)));
+        }
       }
-    } catch (e) {
-      const blocked = e.blocked || (page && await isBlocked());
-      if (blocked) {
-        // Leave the survey pending: we never got an answer for it.
-        surveyLog(s, 'waf-block', Date.now() - t0, 'session aborted');
-        log('WAF BLOCK — stopping the session. Do not retry; wait it out.');
-        exitCode = 3;
-        break;
-      }
-      needFresh = true;                 // page state unknown: the next survey starts from a fresh cascade
-      log(`  ERROR: ${e.message.split('\n')[0]}`);
-      if (!DRY) Object.assign(rec, { status: 'failed', why: e.message.split('\n')[0].slice(0, 200), at: ts(),
-        sessions: (rec.sessions || 0) + 1, ...(e.permanent ? { permanent: true } : {}) });
-      surveyLog(s, DRY ? 'dry-error' : 'error', Date.now() - t0, e.message.split('\n')[0].slice(0, 200));
-      if (++consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-        log(`${consecutiveErrors} consecutive errors — ending the session (exit 4).`);
-        exitCode = 4;
-        break;
-      }
-    } finally {
-      if (!DRY) saveState(st);
     }
-    if (i < targets.length - 1 && JITTER_MAX > 0) {
-      await page.waitForTimeout(JITTER_MIN + Math.floor(Math.random() * (JITTER_MAX - JITTER_MIN + 1)));
+
+    await Promise.all(lanes.map(runWorkerLane));
+    await pdfQueue?.drain();
+    const end = summarize(st);
+    log(`\nsession over: done ${end.done}, skipped ${end.skipped}, failed ${end.failed} (${end.failed_retryable} will be retried), remaining ${end.remaining}`);
+    log(`form state: ${Object.entries(formStats).map(([k, v]) => `${k} ${v}`).join(', ')}, bogus_blocked=${blockedBogusReqs}`);
+  } catch (e) {
+    if (e.blocked || (await Promise.all(lanes.map((l) => l.isBlocked()))).some(Boolean)) {
+      log('WAF BLOCK — stopping. Do not retry; wait it out.');
+      exitCode = 3;
+    } else {
+      console.error(e.stack || e.message);
+      exitCode = 1;
     }
   }
-  await pdfQueue?.drain();
-  const end = summarize(st);
-  log(`\nsession over: done ${end.done}, skipped ${end.skipped}, failed ${end.failed} (${end.failed_retryable} will be retried), remaining ${end.remaining}`);
-  log(`form state: ${Object.entries(formStats).map(([k, v]) => `${k} ${v}`).join(', ')}, bogus_blocked=${blockedBogusReqs}`);
-} catch (e) {
-  if (e.blocked || (page && await isBlocked())) { log('WAF BLOCK — stopping. Do not retry; wait it out.'); exitCode = 3; }
-  else { console.error(e.stack || e.message); exitCode = 1; }
+  await shutdown(exitCode, lanes);
 }
-await shutdown(exitCode);
+
+if (isMain) main();
