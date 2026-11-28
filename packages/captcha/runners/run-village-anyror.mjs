@@ -41,7 +41,8 @@
 // for good on exit 3.
 //
 // Exit codes: 0 session finished (or nothing pending) · 3 WAF block · 4 too many consecutive
-// errors (network/site down — the loop tries again after its long pause) · 1 crash.
+// errors (network/site down — the loop tries again after its long pause) · 6 repeated single-POST
+// WAF signature blocks (GET clean — rest village only) · 1 crash.
 import { chromium } from 'playwright-core';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
@@ -273,6 +274,7 @@ export const isBlockedHtml = (html) => {
   const body = (html.match(/<body[^>]*>([\s\S]*)/i) || [, html])[1].replace(/<[^>]+>/g, ' ').slice(0, 600);
   return /blocked|fortiweb|attack|denied/i.test(`${title} ${body}`);
 };
+export const isSinglePostBlockCandidate = (status, html) => status === 500 && isBlockedHtml(html);
 export const extractAlertFromHtml = (html) => {
   const scripts = html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi);
   for (const sm of scripts) {
@@ -505,7 +507,26 @@ function createLane(id, formStats) {
       throw new Error(res.error);
     }
     if (res.status === 403 || res.status === 429 || isBlockedHtml(res.html)) {
-      throw blockedError(`fetch status=${res.status} ${describeBlockedHtml(res.html)}`);
+      const detail = `fetch status=${res.status} ${describeBlockedHtml(res.html)}`;
+      if (isSinglePostBlockCandidate(res.status, res.html)) {
+        try {
+          await page.goto(ANYROR_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
+          const probeBlk = await isBlocked();
+          if (!probeBlk) {
+            needFresh = true;
+            throw Object.assign(new Error(`single-POST WAF signature reject (GET probe clean): ${detail}`), { postBlock: true });
+          }
+          throw blockedError(`${detail}; GET probe ALSO blocked: ${probeBlk}`);
+        } catch (ge) {
+          if (ge.blocked || ge.postBlock) throw ge;
+          const online = await hasInternet();
+          if (!online || classifyNetError(ge.message) === 'offline') {
+            throw Object.assign(new Error(`offline during block probe: ${ge.message.split('\n')[0]}`), { offline: true });
+          }
+          throw blockedError(`${detail}; GET probe failed: ${ge.message.split('\n')[0]}`);
+        }
+      }
+      throw blockedError(detail);
     }
     return res;
   }
@@ -1004,7 +1025,7 @@ async function main() {
     const laneCount = Math.min(LANES, targets.length);
     for (let k = 1; k < laneCount; k++) lanes.push(createLane(k, formStats));
 
-    let nextIdx = 0, consecutiveErrors = 0, consecutiveDrops = 0, consecutiveOffline = 0, aborted = false;
+    let nextIdx = 0, consecutiveErrors = 0, consecutiveDrops = 0, consecutiveOffline = 0, postBlocks = 0, aborted = false;
     async function runWorkerLane(lane) {
       if (lane.id > 0) await lane.waitMs(lane.id * (3000 + Math.floor(Math.random() * 2000)));
       while (!aborted) {
@@ -1060,7 +1081,19 @@ async function main() {
             break;
           }
           lane.markNeedFresh(true);
-          if (e.offline || classifyNetError(e.message) === 'offline') {
+          if (e.postBlock) {
+            consecutiveDrops = 0;
+            consecutiveOffline = 0;
+            log(`${lane.prefix}  POST-BLOCK (GET clean; regenerating __VIEWSTATE via fresh cascade): ${e.message.slice(0, 180)}`);
+            surveyLog(s, DRY ? 'dry-error' : 'post-block', Date.now() - t0, e.message.slice(0, 200));
+            if (++postBlocks >= 2) {
+              log(`${lane.prefix}${postBlocks} single-POST WAF blocks in one session — resting village only (exit 6).`);
+              exitCode = 6;
+              aborted = true;
+              break;
+            }
+            await lane.waitMs(5000 + Math.floor(Math.random() * 3000));
+          } else if (e.offline || classifyNetError(e.message) === 'offline') {
             consecutiveDrops = 0;
             log(`${lane.prefix}  OFFLINE: ${e.message.split('\n')[0]}`);
             surveyLog(s, DRY ? 'dry-error' : 'offline', Date.now() - t0, e.message.split('\n')[0].slice(0, 200));

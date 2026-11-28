@@ -26,6 +26,7 @@
 //   alone), worker target -> max(1, N-2). More than 3 blocks in 24 h -> output/_district/HALT.
 //   Several loops exiting 3 inside one cooldown count as one block event.
 // Site/network down (loop exit 4): 15 min global site pause (no new launches, no attempt burned).
+// Single-POST WAF signature block with clean GET probe (loop exit 6): rest ONLY that village (60m, or 6h on 3rd) without penalizing its IP group.
 // Other non-zero exit: retry the village after 30 min, failed after 3 attempts.
 // Village finished -> drive-offload.sh <Name> <DISTRICT_EN> <Taluka_en> in the background, one at a time.
 // Disk: < 12 GB free on the repo filesystem -> no new villages.
@@ -425,6 +426,7 @@ function onExit(name, code, sig) {
     v.status = 'pending';
     if (!draining) { v.retry_after = new Date(now + RETRY_MS).toISOString(); log(`  ${name} loop was killed — back to pending, not before ${v.retry_after}`); }
   } else if (code === 0) {
+    delete v.post_blocks;
     if (v.remaining === 0) { v.status = 'done'; v.finished_at = ts(); v.offload = 'pending'; }
     else {
       // Session finished cleanly with surveys left: rest this village 15–25 min and free the worker slot.
@@ -447,6 +449,13 @@ function onExit(name, code, sig) {
     v.retry_after = new Date(now + 15 * MIN).toISOString();
     Q.site_pause_until = new Date(now + 15 * MIN).toISOString();
     log(`  ${name} exited 4 (site/network down) — 15m global launch pause until ${Q.site_pause_until}`);
+  } else if (code === 6) {
+    // Single-POST WAF signature block (GET probe clean): rest ONLY this village, never penalize the IP group.
+    v.status = 'pending';
+    v.post_blocks = (v.post_blocks || 0) + 1;
+    const waitMin = v.post_blocks >= 3 ? 360 : 60;
+    v.retry_after = new Date(now + waitMin * MIN).toISOString();
+    log(`  ${name} exited 6 (single-POST WAF block, GET clean) — resting ONLY ${name} for ${waitMin}m (g${chromeGroup(k)} unaffected)`);
   } else {
     v.attempts = (v.attempts || 0) + 1;
     if (v.attempts >= MAX_ATTEMPTS) { v.status = 'failed'; log(`  ${name} FAILED after ${v.attempts} attempts`); }

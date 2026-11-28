@@ -6,7 +6,7 @@ import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isBlockedHtml, describeBlockedHtml, extractAlertFromHtml, classifyFetchError } from '../runners/run-village-anyror.mjs';
+import { isBlockedHtml, describeBlockedHtml, isSinglePostBlockCandidate, extractAlertFromHtml, classifyFetchError } from '../runners/run-village-anyror.mjs';
 import { classifyNetError, isHardDrop, hasInternet } from '../runners/net-check.mjs';
 import { pickNextVillage, proxyForGroup, pickNextSlot } from '../runners/district-run.mjs';
 
@@ -18,6 +18,10 @@ const PNG_1X1_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mN
 test('isBlockedHtml and extractAlertFromHtml handle normal, WAF, and alert HTML', () => {
   assert.equal(isBlockedHtml('<title>Web Page Blocked</title><body>FortiWeb Attack</body>'), true);
   assert.match(describeBlockedHtml('<title>Web Page Blocked</title><body>FortiWeb Attack</body>'), /title="Web Page Blocked" snippet="FortiWeb Attack"/);
+  assert.equal(isSinglePostBlockCandidate(500, '<title>The URL you requested has been blocked</title><body>Web Page Blocked</body>'), true);
+  assert.equal(isSinglePostBlockCandidate(403, '<title>The URL you requested has been blocked</title>'), false);
+  assert.equal(isSinglePostBlockCandidate(200, '<title>-: Any RoR @ Anywhere :-</title>'), false);
+  assert.equal(isSinglePostBlockCandidate(500, '<title>Runtime Error</title><body>Server Error</body>'), false);
   assert.equal(isBlockedHtml('<title>Access Denied</title><body>blocked by policy</body>'), true);
   assert.equal(isBlockedHtml('<title>-: Any RoR @ Anywhere :-</title><body><div>Survey</div></body>'), false);
 
