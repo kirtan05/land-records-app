@@ -23,6 +23,12 @@ import { normalizeSurvey } from '../../core/normalize.mjs';
 import { searchWithAutoCaptcha } from '../solvers/ircms.mjs';
 import { REPO } from '../../core/repo-root.mjs';
 
+process.on('unhandledRejection', (err) => {
+  if (/Page\.handleJavaScriptDialog/.test(String(err?.message || err))) return;
+  console.error(err);
+  process.exit(1);
+});
+
 const PAGE_URL = 'https://ircms.gujarat.gov.in/ViewSurveyList';
 const arg = (n) => (process.argv.find((a) => a.startsWith(`--${n}=`)) || '').split('=').slice(1).join('=');
 const only = arg('only');
@@ -82,7 +88,7 @@ async function pickOption(sel, name) {
   const opts = await page.evaluate((sel) => Array.from(document.querySelector(sel).options).map((o) => ({ value: o.value, text: o.text.trim() })), sel);
   const n = name.trim().toLowerCase();
   const hit = opts.find((o) => o.text.toLowerCase() === n || o.text.split(':')[0].trim().toLowerCase() === n);
-  if (!hit) { console.log(`no ${sel} option "${name}"; have: ${opts.map((o) => o.text).join(', ')}`); await closeBrowser(); process.exit(1); }
+  if (!hit) { console.log(`no ${sel} option "${name}"; have: ${opts.map((o) => o.text).join(', ')}`); await closeBrowser(); process.exit(2); }
   await page.selectOption(sel, hit.value);
   return hit;
 }

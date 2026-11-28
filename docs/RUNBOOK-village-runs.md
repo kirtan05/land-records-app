@@ -1,9 +1,26 @@
 # Runbook: whole-village runs
 
+> **Current operations (Anand + Kheda, 899 villages):** Use the parallel district orchestrators below (`district-run.mjs` for AnyRoR, `district-ircms.mjs` for iRCMS). See [SCRAPER-ARCHITECTURE.md](./SCRAPER-ARCHITECTURE.md) for how the unified `main` architecture works, measured speed/footprint gains, and WAF safety rules. The single-village `village-loop.sh` / `village-watchdog.sh` workflow further down is kept for manual single-village diagnostics only — **never run `village-watchdog.sh` alongside the district orchestrators**.
+
+## District-wide runs (current — Anand + Kheda)
+
+| Portal | Start (detached) | Status / Dry plan | Graceful stop | Display & Workers |
+|---|---|---|---|---|
+| **AnyRoR** | `setsid nohup node packages/captcha/runners/district-run.mjs --workers=8 >/dev/null 2>&1 </dev/null &` | `node packages/captcha/runners/district-run.mjs --status` / `--dry` | `node packages/captcha/runners/district-run.mjs --stop` (`--stop --now` kills in-flight sessions) | `Xvfb :90`, shared Chrome CDP (`:9221+`, 4 workers/Chrome), shared `output/_district/solver.sock`, auto Drive offload (`drive-offload.sh`) |
+| **iRCMS** | `setsid nohup node packages/captcha/runners/district-ircms.mjs --workers=4 >/dev/null 2>&1 </dev/null &` | `node packages/captcha/runners/district-ircms.mjs --status` / `--dry` | `node packages/captcha/runners/district-ircms.mjs --stop` | `Xvfb :95`, 1 Chrome/worker via CDP (`:9231+`, `--workers-per-chrome=1` to avoid non-revenue alert races) |
+
+- **Queue & logs**: `output/_district/{queue.json,orchestrator.log,blocks.log,HALT}` (AnyRoR) and `output/_district_ircms/{queue.json,orchestrator.log,blocks.log,HALT}` (iRCMS).
+- **WAF / network recovery**: Both orchestrators halt automatic launches on `HALT` (`>3` exit-3 WAF blocks in 24 h; clear with `--clear-halt`) and apply a 15-minute `site_pause_until` on exit 4 (site/network outage) without burning village attempts.
+- **Manual offload check**: `packages/captcha/runners/drive-offload.sh --dry <Village> <DISTRICT_EN> <Taluka_en>` verifies what would be archived to `gdrive5tb:landdesk-scrape/anyror/` (JSON files stay on local disk; `.pdf`/`.html` move into verified `.tar.zst` archives).
+
+---
+
+## Single-village manual runs (legacy / diagnostics)
+
 Two runners fetch every survey in one village for the family's own analysis: AnyRoR
 integrated records (`run-village-anyror.mjs`, driven by `village-loop.sh`) and iRCMS orders
-(`run-village-ircms.mjs`). Both are slow, headed and single-session on purpose. Details of
-each live in `packages/captcha/README.md`; this page is the operating guide. The examples use
+(`run-village-ircms.mjs`). Details of
+each live in `packages/captcha/README.md`; this section covers manual single-village operation. The examples use
 Bhalej.
 
 ## Check status

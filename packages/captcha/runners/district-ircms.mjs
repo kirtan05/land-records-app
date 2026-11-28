@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // District-wide parallel orchestrator for the iRCMS village runner (run-village-ircms.mjs):
-// every village of Anand (15) and Kheda (16), N at a time, sharing one Xvfb (:95) and one headed
-// Chrome per --workers-per-chrome workers via CDP (isolated BrowserContexts), so nothing opens on
-// the desktop.
+// every village of Anand (15) and Kheda (16), N at a time, sharing one Xvfb (:95) and 1
+// lightweight Chrome per worker via CDP (required because viewnewcasestatus fires JS alert()
+// on non-revenue cases, causing multi-client CDP DialogManager races if multiple Playwright
+// clients attach to the same Chrome), so nothing opens on the desktop.
 //
 //   setsid nohup node packages/captcha/runners/district-ircms.mjs --workers=4 >/dev/null 2>&1 &
 //   node packages/captcha/runners/district-ircms.mjs --status      # one screen, no side effects
@@ -10,13 +11,13 @@
 //   node packages/captcha/runners/district-ircms.mjs --stop        # SIGTERM runners, exit cleanly
 //
 // Options: --workers=N (default 4) · --only=Name[,Name] · --max-session=N (default 400) ·
-//   --stagger=SEC (default 20) · --display=N (default 95) · --workers-per-chrome=N (default 4) ·
+//   --stagger=SEC (default 20) · --display=N (default 95) · --workers-per-chrome=N (default 1) ·
 //   --proxy=<url> · --clear-halt.
 //
 // WAF (runner exit 3): blocks.log line, 3 h global cooldown, worker target -> max(1, N-2),
 //   >3 blocks in 24 h -> output/_district_ircms/HALT.
 // Site/network down (exit 4): 15 min global launch pause (no attempt burned).
-// Dropdown name mismatch (exit 1): village marked failed (skipped).
+// Dropdown name mismatch (exit 2): village marked failed (skipped).
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync, openSync,
   statSync, cpSync, unlinkSync } from 'node:fs';
@@ -54,7 +55,7 @@ const flag = (k) => opts.includes(`--${k}`);
 const PASS = [...opts.filter((a) => a.startsWith('--runner-arg=')).map((a) => a.slice(13)), ...(dd >= 0 ? argv.slice(dd + 1) : [])];
 const ONLY = arg('only') ? new Set(arg('only').split(',')) : null;
 const SHARED_DISP = +arg('display', 95) || 95;
-const WORKERS_PER_CHROME = Math.max(1, +arg('workers-per-chrome', 4) || 4);
+const WORKERS_PER_CHROME = Math.max(1, +arg('workers-per-chrome', 1) || 1);
 const MAX_SESSION = Math.max(1, +arg('max-session', 400) || 400);
 const PROXY = arg('proxy', process.env.IRCMS_PROXY || '');
 const CHROME_ARGS = [
@@ -323,10 +324,10 @@ function onExit(name, code, sig) {
       v.retry_after = new Date(now + restMs).toISOString();
       log(`  ${name} resting ${Math.round(restMs / MIN)}m until ${v.retry_after}; worker slot w${k} freed`);
     }
-  } else if (code === 1) {
+  } else if (code === 2) {
     v.status = 'failed';
     v.why = 'dropdown name not found on iRCMS';
-    log(`  ${name} FAILED (exit 1 — dropdown mismatch, skipping)`);
+    log(`  ${name} FAILED (exit 2 — dropdown mismatch, skipping)`);
   } else if (code === 3) {
     v.status = 'pending';
     onBlock(v, now);
