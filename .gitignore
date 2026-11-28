@@ -135,3 +135,4 @@ handover-*.ndjson
 # ===== Runner output + per-village survey lists scraped from the portals (regenerable) =====
 output/
 data/catalog/village-surveys/
+packages/captcha/deeds-run.json
