@@ -6,7 +6,7 @@
 
 | Portal | Start (detached) | Status / Dry plan | Graceful stop | Display & Workers |
 |---|---|---|---|---|
-| **AnyRoR** | `setsid nohup node packages/captcha/runners/district-run.mjs --workers=8 >/dev/null 2>&1 </dev/null &` | `node packages/captcha/runners/district-run.mjs --status` / `--dry` | `node packages/captcha/runners/district-run.mjs --stop` (`--stop --now` kills in-flight sessions) | `Xvfb :90`, shared Chrome CDP (`:9221+`, 4 workers/Chrome), shared `output/_district/solver.sock`, auto Drive offload (`drive-offload.sh`) |
+| **AnyRoR (split 4+4 IPs)** | `setsid nohup packages/captcha/runners/ssh-socks-relay.sh 1088 ubuntu@140.245.248.22 ~/.ssh/hikrec_oracle >/dev/null 2>&1 </dev/null &` then `setsid nohup node packages/captcha/runners/district-run.mjs --workers=8 --workers-per-chrome=4 --proxies=direct,socks5://127.0.0.1:1088 >/dev/null 2>&1 </dev/null &` | `node packages/captcha/runners/district-run.mjs --status` / `--dry` | `node packages/captcha/runners/district-run.mjs --stop` (`--stop --now` kills in-flight sessions) | `Xvfb :90`, Chrome `g1` (`:9221`, direct home IP) + Chrome `g2` (`:9222`, Oracle SOCKS5 `:1088`), shared `output/_district/solver.sock`, auto Drive offload |
 | **iRCMS** | `setsid nohup node packages/captcha/runners/district-ircms.mjs --workers=4 >/dev/null 2>&1 </dev/null &` | `node packages/captcha/runners/district-ircms.mjs --status` / `--dry` | `node packages/captcha/runners/district-ircms.mjs --stop` | `Xvfb :95`, 1 Chrome/worker via CDP (`:9231+`, `--workers-per-chrome=1` to avoid non-revenue alert races) |
 
 - **Queue & logs**: `output/_district/{queue.json,orchestrator.log,blocks.log,HALT}` (AnyRoR) and `output/_district_ircms/{queue.json,orchestrator.log,blocks.log,HALT}` (iRCMS).

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBlockedHtml, extractAlertFromHtml, classifyFetchError } from '../runners/run-village-anyror.mjs';
 import { classifyNetError, isHardDrop, hasInternet } from '../runners/net-check.mjs';
-import { pickNextVillage } from '../runners/district-run.mjs';
+import { pickNextVillage, proxyForGroup, pickNextSlot } from '../runners/district-run.mjs';
 
 const PKG_DIR = fileURLToPath(new URL('..', import.meta.url));
 const PY = join(PKG_DIR, '.venv/bin/python');
@@ -75,6 +75,36 @@ test('pickNextVillage prioritizes started villages, respects retry_after and max
   assert.equal(pickNextVillage(villages, { now, maxPartial: 2 }), null);
   // With higher cap, Untouched1 starts
   assert.equal(pickNextVillage(villages, { now, maxPartial: 3 })?.name, 'Untouched1');
+});
+
+test('proxyForGroup and pickNextSlot handle multi-IP groups and per-group cooldowns', () => {
+  const proxies = ['direct', 'socks5://127.0.0.1:1088'];
+  assert.equal(proxyForGroup(1, proxies), '');
+  assert.equal(proxyForGroup(2, proxies), 'socks5://127.0.0.1:1088');
+  assert.equal(proxyForGroup(3, proxies), '');
+  assert.equal(proxyForGroup(1, []), '');
+
+  const now = Date.parse('2026-11-28T11:00:00Z');
+  const cdFuture = new Date(now + 3600e3).toISOString();
+  const cdPast = new Date(now - 60e3).toISOString();
+
+  // g1 in cooldown -> skips k=1..4, picks k=5 (g=2)
+  assert.deepEqual(pickNextSlot({
+    targetWorkers: 8, workersPerChrome: 4, busyWorkers: new Set(), now,
+    groupCooldowns: { 1: cdFuture }, groupTargets: { 1: 4, 2: 4 }, groupRunning: {},
+  }), { k: 5, g: 2 });
+
+  // g2 already has 3 running against cap 3 -> stops and returns null while g1 is cooling down
+  assert.equal(pickNextSlot({
+    targetWorkers: 8, workersPerChrome: 4, busyWorkers: new Set([5, 6, 7]), now,
+    groupCooldowns: { 1: cdFuture }, groupTargets: { 1: 4, 2: 3 }, groupRunning: { 2: 3 },
+  }), null);
+
+  // g1 cooldown expired -> picks k=1 (g=1)
+  assert.deepEqual(pickNextSlot({
+    targetWorkers: 8, workersPerChrome: 4, busyWorkers: new Set([5, 6, 7, 8]), now,
+    groupCooldowns: { 1: cdPast }, groupTargets: { 1: 4, 2: 4 }, groupRunning: { 2: 4 },
+  }), { k: 1, g: 1 });
 });
 
 test('infer.py --unix-sock solves base64 PNG and unlinks socket on SIGTERM', async (t) => {

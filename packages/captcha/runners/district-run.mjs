@@ -13,8 +13,11 @@
 // Options: --workers=N (persisted; changeable on restart) · --only=Name[,Name] (restrict the queue) ·
 //   --runner-arg=<flag> (repeatable, or everything after `--`: passed to the loop/runner, e.g. --max=3) ·
 //   --stagger=SEC (min gap between two launches, default 30) · --display=N (default 90) ·
-//   --workers-per-chrome=N (default 4) · --proxy=<url> · --isolated-chrome · --legacy-loop ·
-//   --clear-halt · --no-offload · --offload-existing.
+//   --workers-per-chrome=N (default 4) · --proxy=<url> · --proxies=<p1,p2,...> (e.g. direct,socks5://127.0.0.1:1088) ·
+//   --isolated-chrome · --legacy-loop · --clear-halt · --no-offload · --offload-existing.
+//
+// Multi-IP (--proxies with >1 entry): each Chrome group g uses PROXIES[(g-1) % len] and tracks its own
+//   3 h WAF cooldown and per-group worker cap independently, so one IP cooling down does not stop another.
 //
 // Zero-idle rotation: after a 300-survey session finishes cleanly (code 0, remaining > 0), the
 // village rests 15–25 min while the worker slot immediately picks up the next village (started
@@ -71,11 +74,35 @@ const NO_OFFLOAD = flag('no-offload'), OFFLOAD_EXISTING = flag('offload-existing
 const ISOLATED_CHROME = flag('isolated-chrome'), LEGACY_LOOP = flag('legacy-loop');
 const SHARED_DISP = +arg('display', 90) || 90;
 const WORKERS_PER_CHROME = Math.max(1, +arg('workers-per-chrome', 4) || 4);
+export function proxyForGroup(g, proxies) {
+  if (!proxies || !proxies.length) return '';
+  const raw = String(proxies[(g - 1) % proxies.length] || '').trim();
+  return (!raw || raw === 'direct' || raw === 'none') ? '' : raw;
+}
+
 const PROXY = arg('proxy', process.env.ANYROR_PROXY || '');
-const CHROME_ARGS = [
-  process.env.DISTRICT_CHROME_ARGS ?? DEFAULT_CHROME_ARGS,
-  PROXY ? `--proxy-server=${PROXY}` : '',
-].filter(Boolean).join(' ');
+const PROXIES_RAW = arg('proxies', process.env.ANYROR_PROXIES || '');
+const PROXIES = PROXIES_RAW
+  ? PROXIES_RAW.split(',').map((s) => s.trim()).filter(Boolean)
+  : (PROXY ? [PROXY] : []);
+const MULTI_IP = PROXIES.length > 1;
+const proxyOf = (g) => proxyForGroup(g, PROXIES);
+const proxyLabel = (g) => proxyOf(g) || 'direct';
+const BASE_CHROME_ARGS = process.env.DISTRICT_CHROME_ARGS ?? DEFAULT_CHROME_ARGS;
+const chromeArgsForGroup = (g) => {
+  const p = proxyOf(g);
+  return [BASE_CHROME_ARGS, p ? `--proxy-server=${p}` : ''].filter(Boolean).join(' ');
+};
+async function proxyReady(proxyUrl) {
+  if (!proxyUrl) return true;
+  try {
+    const u = new URL(proxyUrl);
+    if (!u.hostname || !u.port) return true;
+    return await hasInternet({ timeoutMs: 1200, targets: [[u.hostname, +u.port]] });
+  } catch {
+    return true;
+  }
+}
 const STAGGER_MS = (+arg('stagger', 30) || 0) * 1000;
 
 const ts = () => new Date().toISOString();
@@ -127,7 +154,16 @@ function buildPlan() {
 const stateOf = (name) => readJson(join(STATE_DIR, `${name}.json`))?.summary || null;
 function loadQueue() {
   const plan = buildPlan();
-  const q = readJson(QUEUE) || { created: ts(), target_workers: null, cooldown_until: null, block_events: [], villages: [] };
+  const q = readJson(QUEUE) || {
+    created: ts(), target_workers: null, cooldown_until: null,
+    group_cooldowns: {}, group_block_events: {}, group_targets: {}, group_halted: {},
+    block_events: [], villages: [],
+  };
+  q.group_cooldowns ||= {};
+  q.group_block_events ||= {};
+  q.group_targets ||= {};
+  q.group_halted ||= {};
+  q.block_events ||= [];
   const by = new Map(q.villages.map((v) => [v.name, v]));
   q.villages = plan.map((p) => ({ status: 'pending', attempts: 0, ...by.get(p.name), ...p }));
   for (const v of q.villages) refreshCounts(v);
@@ -186,13 +222,28 @@ function status() {
   const now = Date.now();
   console.log(`== district-run ${new Date().toLocaleString('en-GB')} ==  orchestrator: ${orch ? `running (pid ${pid})` : 'NOT running'}${existsSync(HALT) ? '   !! HALT: ' + readFileSync(HALT, 'utf8').trim() : ''}`);
   console.log(`worker target ${Q.target_workers ?? '-'}   cooldown ${Q.cooldown_until && Date.parse(Q.cooldown_until) > now ? 'remaining ' + fmtDur(Date.parse(Q.cooldown_until) - now) : 'none'}${Q.site_pause_until && Date.parse(Q.site_pause_until) > now ? '   site-pause ' + fmtDur(Date.parse(Q.site_pause_until) - now) : ''}${Q.network_offline ? '   network OFFLINE (since ' + Q.network_offline + ')' : ''}   blocks so far ${Q.block_events.length} (24 h: ${Q.block_events.filter((b) => now - Date.parse(b) < 24 * H).length})   disk free ${gb(freeBytes())}`);
+  const groupKeys = Object.keys(Q.group_cooldowns || {}).concat(Object.keys(Q.group_targets || {}));
+  const numGroups = Math.max(MULTI_IP ? PROXIES.length : 0, ...groupKeys.map(Number).filter(Boolean));
+  if (numGroups > 1) {
+    const runningByG = {};
+    for (const v of Q.villages) if (v.status === 'running') { const g = chromeGroup(v.worker || 1); runningByG[g] = (runningByG[g] || 0) + 1; }
+    const parts = [];
+    for (let g = 1; g <= numGroups; g++) {
+      const k = String(g);
+      const cd = Q.group_cooldowns[k] && Date.parse(Q.group_cooldowns[k]) > now ? `cooldown ${fmtDur(Date.parse(Q.group_cooldowns[k]) - now)}` : Q.group_halted[k] ? 'HALTED' : 'active';
+      const cap = Q.group_targets[k] ?? WORKERS_PER_CHROME;
+      parts.push(`g${g}(${proxyLabel(g)}) ${runningByG[g] || 0}/${cap} ${cd}`);
+    }
+    console.log(`groups: ${parts.join('  |  ')}`);
+  }
   console.log('');
   console.log('wkr disp village                   surveys        last log');
   const running = Q.villages.filter((v) => v.status === 'running').sort((a, b) => a.worker - b.worker);
   for (const v of running) {
     const l = lastLine(v.name);
     const up = alive(v.pid) ? '' : ' (loop dead?)';
-    console.log(`w${String(v.worker).padEnd(2)} :${display(v.worker)}  ${v.name.padEnd(24)} ${`${v.surveys_done ?? 0}/${v.surveys_total ?? '?'}`.padEnd(14)} ${l.age.padStart(6)} ago${up}  ${l.text}`);
+    const grp = numGroups > 1 ? `:${display(v.worker)}/g${chromeGroup(v.worker)}` : `:${display(v.worker)}`;
+    console.log(`w${String(v.worker).padEnd(2)} ${grp.padEnd(6)} ${v.name.padEnd(24)} ${`${v.surveys_done ?? 0}/${v.surveys_total ?? '?'}`.padEnd(14)} ${l.age.padStart(6)} ago${up}  ${l.text}`);
   }
   if (!running.length) console.log('(no worker running)');
   const off = Q.villages.find((v) => v.offload === 'running');
@@ -267,7 +318,7 @@ async function ensureSolver() {
   return true;
 }
 
-const sharedChromes = {};   // group -> { pid, port }
+const sharedChromes = {};   // group -> { pid, port, proxy }
 async function cdpReady(url) {
   try {
     const r = await fetch(`${url}/json/version`, { signal: AbortSignal.timeout(1500) });
@@ -275,11 +326,21 @@ async function cdpReady(url) {
   } catch { return false; }
 }
 async function ensureSharedChrome(g) {
-  const port = cdpPort(g), url = cdpUrl(g);
-  if (sharedChromes[g] && alive(sharedChromes[g].pid) && await cdpReady(url)) return true;
+  const port = cdpPort(g), url = cdpUrl(g), wantProxy = proxyOf(g);
+  if (sharedChromes[g] && sharedChromes[g].proxy === wantProxy && alive(sharedChromes[g].pid) && await cdpReady(url)) return true;
   if (await cdpReady(url)) {
     const existing = pgrep(`remote-debugging-port=${port}`)[0] || 0;
-    if (existing) { sharedChromes[g] = { pid: existing, port }; log(`chrome g${g}: reusing pid ${existing} on :${port}`); return true; }
+    const curProxy = existing ? (cmdline(existing).find((a) => a.startsWith('--proxy-server=')) || '').slice(15) : '';
+    if (existing && curProxy === wantProxy) {
+      sharedChromes[g] = { pid: existing, port, proxy: wantProxy };
+      log(`chrome g${g}: reusing pid ${existing} on :${port} proxy=${proxyLabel(g)}`);
+      return true;
+    }
+    if (existing) {
+      log(`chrome g${g}: killing pid ${existing} on :${port} (proxy changed ${curProxy || 'direct'} -> ${proxyLabel(g)})`);
+      try { process.kill(existing, 'SIGTERM'); } catch { /* gone */ }
+      for (let i = 0; i < 12 && alive(existing); i++) await sleep(250);
+    }
   }
   const prof = ensureProfileDir(sharedProfileFor(g));
   for (const lf of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
@@ -291,17 +352,17 @@ async function ensureSharedChrome(g) {
   const args = [
     '--window-size=1280,800', '--window-position=0,0', '--no-first-run',
     '--no-default-browser-check', '--disable-session-crashed-bubble',
-    ...CHROME_ARGS.split(/\s+/).filter(Boolean),
+    ...chromeArgsForGroup(g).split(/\s+/).filter(Boolean),
     `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${prof}`, 'about:blank',
   ];
   const c = spawn('nice', ['-n', '15', 'ionice', '-c3', CHROME_BIN, ...args],
     { cwd: ROOT, env, detached: true, stdio: ['ignore', fd, fd] });
   c.unref();
-  sharedChromes[g] = { pid: c.pid, port };
+  sharedChromes[g] = { pid: c.pid, port, proxy: wantProxy };
   for (let i = 0; i < 40; i++) {
     if (!alive(c.pid)) break;
-    if (await cdpReady(url)) { log(`chrome g${g}: started (pid ${c.pid}) on :${SHARED_DISP} cdp=${url}`); return true; }
+    if (await cdpReady(url)) { log(`chrome g${g}: started (pid ${c.pid}) on :${SHARED_DISP} cdp=${url} proxy=${proxyLabel(g)}`); return true; }
     await sleep(250);
   }
   log(`chrome g${g}: failed to start on :${port}`);
@@ -314,8 +375,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = new Map();   // name -> { pid, k, child|null (adopted) }
 
 function launch(v, k, useSolverSock) {
-  const disp = display(k);
-  const env = { ...process.env, DISPLAY: `:${disp}`, XDG_SESSION_TYPE: 'x11', ANYROR_CHROME_ARGS: CHROME_ARGS };
+  const disp = display(k), g = chromeGroup(k);
+  const env = { ...process.env, DISPLAY: `:${disp}`, XDG_SESSION_TYPE: 'x11', ANYROR_CHROME_ARGS: chromeArgsForGroup(g) };
   delete env.WAYLAND_DISPLAY;
   if (useSolverSock) env.ANYROR_SOLVER_SOCK = SOLVER_SOCK;
   const args = [`--district=${v.district}`, `--taluka=${v.taluka}`, `--village=${v.village}`, `--name=${v.name}`, `--worker=${k}`];
@@ -323,7 +384,7 @@ function launch(v, k, useSolverSock) {
     ensureProfileDir(profileFor(k));
     args.push(`--profile=${profileFor(k)}`);
   } else {
-    env.ANYROR_CDP_URL = cdpUrl(chromeGroup(k));
+    env.ANYROR_CDP_URL = cdpUrl(g);
   }
   if (!LEGACY_LOOP) args.push('--once');
   args.push(...PASS);
@@ -333,7 +394,7 @@ function launch(v, k, useSolverSock) {
   delete v.retry_after;
   children.set(v.name, { pid: c.pid, k, child: c });
   c.on('exit', (code, sig) => onExit(v.name, code, sig));
-  log(`w${k}: START ${v.name} (${v.district}/${v.taluka}/${v.village} ${v.taluka_en}) loop pid ${c.pid} on :${disp}${ISOLATED_CHROME ? '' : ` cdp=${env.ANYROR_CDP_URL}`} args ${args.join(' ')}`);
+  log(`w${k}: START ${v.name} (${v.district}/${v.taluka}/${v.village} ${v.taluka_en}) loop pid ${c.pid} on :${disp}${ISOLATED_CHROME ? '' : ` cdp=${env.ANYROR_CDP_URL}`} proxy=${proxyLabel(g)} args ${args.join(' ')}`);
   saveQueue();
 }
 
@@ -395,6 +456,31 @@ function onExit(name, code, sig) {
 function onBlock(v, now) {
   const live = Q.villages.filter((x) => x.status === 'running').length;
   const fetched = surveysSince(startedNames(), now - H);
+  const gNum = chromeGroup(v.worker || 1), gKey = String(gNum);
+  if (MULTI_IP) {
+    const sameEvent = Q.group_cooldowns[gKey] && Date.parse(Q.group_cooldowns[gKey]) > now;
+    appendFileSync(BLOCKS, `${ts()}\tlive_workers=${live + 1}\tsurveys_last_hour=${fetched}\tvillage=${v.name}\tworker=w${v.worker}\tgroup=g${gNum}\tproxy=${proxyLabel(gNum)}${sameEvent ? '\tsame-event' : ''}\n`);
+    if (sameEvent) { log(`  WAF block on ${v.name} (g${gNum} ${proxyLabel(gNum)}) — inside cooldown, same event`); return; }
+    const iso = new Date(now).toISOString();
+    Q.block_events.push(iso);
+    (Q.group_block_events[gKey] ||= []).push(iso);
+    Q.group_cooldowns[gKey] = new Date(now + COOLDOWN_MS).toISOString();
+    const prev = Q.group_targets[gKey] ?? WORKERS_PER_CHROME;
+    Q.group_targets[gKey] = Math.max(1, prev - 1);
+    log(`  WAF BLOCK on ${v.name} [g${gNum} ${proxyLabel(gNum)}] (${live + 1} live, ${fetched} surveys/h) — group cooldown until ${Q.group_cooldowns[gKey]}, group target ${prev} -> ${Q.group_targets[gKey]}`);
+    const recent = Q.group_block_events[gKey].filter((b) => now - Date.parse(b) < 24 * H).length;
+    if (recent > 3) {
+      Q.group_halted[gKey] = ts();
+      log(`  GROUP HALT: g${gNum} (${proxyLabel(gNum)}) had ${recent} blocks in 24 h`);
+      const numGroups = Math.max(PROXIES.length, Math.ceil((Q.target_workers || WORKERS_PER_CHROME) / WORKERS_PER_CHROME));
+      const allHalted = Array.from({ length: numGroups }, (_, i) => String(i + 1)).every((k) => Q.group_halted[k]);
+      if (allHalted) {
+        writeFileSync(HALT, `${ts()} all ${numGroups} proxy groups halted (>3 blocks in 24 h). Delete this file (or --clear-halt) to resume.\n`);
+        log('  HALT: all proxy groups halted');
+      }
+    }
+    return;
+  }
   const sameEvent = Q.cooldown_until && Date.parse(Q.cooldown_until) > now;
   appendFileSync(BLOCKS, `${ts()}\tlive_workers=${live + 1}\tsurveys_last_hour=${fetched}\tvillage=${v.name}\tworker=w${v.worker}\ttarget=${Q.target_workers}${sameEvent ? '\tsame-event' : ''}\n`);
   if (sameEvent) { log(`  WAF block on ${v.name} — inside the current cooldown, same event`); return; }
@@ -456,8 +542,26 @@ export function pickNextVillage(villages, { only = null, now = Date.now(), maxPa
   return eligible[0];
 }
 
+export function pickNextSlot({
+  targetWorkers, workersPerChrome = 4, busyWorkers = new Set(), now = Date.now(),
+  groupCooldowns = {}, groupHalted = {}, groupTargets = {}, groupRunning = {}, skipGroups = new Set(),
+}) {
+  for (let k = 1; k <= targetWorkers; k++) {
+    if (busyWorkers.has(k)) continue;
+    const g = Math.ceil(k / Math.max(1, workersPerChrome));
+    const gk = String(g);
+    if (skipGroups.has(g) || groupHalted[gk]) continue;
+    if (groupCooldowns[gk] && Date.parse(groupCooldowns[gk]) > now) continue;
+    const cap = groupTargets[gk] ?? workersPerChrome;
+    if ((groupRunning[gk] || 0) >= cap) continue;
+    return { k, g };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------- scheduler
 let lastLaunch = 0, diskLow = false, cooldownLogged = false, sitePauseLogged = false, networkOffline = false;
+const groupCooldownLogged = new Set(), proxyDownLogged = new Set();
 async function tick() {
   if (draining) return;
   const now = Date.now();
@@ -492,9 +596,20 @@ async function tick() {
   }
   maybeOffload();
   if (existsSync(HALT)) return;
-  const cd = Q.cooldown_until && Date.parse(Q.cooldown_until) > now;
-  if (cd) { if (!cooldownLogged) { log(`cooldown until ${Q.cooldown_until} — no new villages`); cooldownLogged = true; } return; }
-  if (cooldownLogged) { log(`cooldown over — resuming with worker target ${Q.target_workers}`); cooldownLogged = false; }
+  if (!MULTI_IP) {
+    const cd = Q.cooldown_until && Date.parse(Q.cooldown_until) > now;
+    if (cd) { if (!cooldownLogged) { log(`cooldown until ${Q.cooldown_until} — no new villages`); cooldownLogged = true; } return; }
+    if (cooldownLogged) { log(`cooldown over — resuming with worker target ${Q.target_workers}`); cooldownLogged = false; }
+  } else {
+    for (const [gk, until] of Object.entries(Q.group_cooldowns || {})) {
+      if (until && Date.parse(until) > now) {
+        if (!groupCooldownLogged.has(gk)) { log(`g${gk} (${proxyLabel(+gk)}) cooldown until ${until}`); groupCooldownLogged.add(gk); }
+      } else if (groupCooldownLogged.has(gk)) {
+        log(`g${gk} (${proxyLabel(+gk)}) cooldown over — resuming (target ${Q.group_targets[gk] ?? WORKERS_PER_CHROME})`);
+        groupCooldownLogged.delete(gk);
+      }
+    }
+  }
   const sp = Q.site_pause_until && Date.parse(Q.site_pause_until) > now;
   if (sp) { if (!sitePauseLogged) { log(`site pause until ${Q.site_pause_until} — no new villages`); sitePauseLogged = true; } return; }
   if (sitePauseLogged) { log(`site pause over — resuming`); sitePauseLogged = false; }
@@ -502,10 +617,36 @@ async function tick() {
   if (free < MIN_FREE) { if (!diskLow) log(`disk free ${gb(free)} < 12 GB — no new villages`); diskLow = true; return; }
   if (diskLow) { log(`disk free ${gb(free)} — recovered`); diskLow = false; }
   if (now - lastLaunch < STAGGER_MS) return;
-  const busy = new Set(Q.villages.filter((v) => v.status === 'running').map((v) => v.worker));
-  if (busy.size >= Q.target_workers) return;
-  let k = 1; while (busy.has(k)) k++;
-  if (k > Q.target_workers) return;
+  const busy = new Set(), groupRunning = {};
+  for (const v of Q.villages) if (v.status === 'running') {
+    busy.add(v.worker);
+    const gk = String(chromeGroup(v.worker || 1));
+    groupRunning[gk] = (groupRunning[gk] || 0) + 1;
+  }
+  let slot = null;
+  if (MULTI_IP) {
+    const skipGroups = new Set();
+    while (true) {
+      const cand = pickNextSlot({
+        targetWorkers: Q.target_workers, workersPerChrome: WORKERS_PER_CHROME, busyWorkers: busy, now,
+        groupCooldowns: Q.group_cooldowns, groupHalted: Q.group_halted, groupTargets: Q.group_targets,
+        groupRunning, skipGroups,
+      });
+      if (!cand) break;
+      if (await proxyReady(proxyOf(cand.g))) {
+        if (proxyDownLogged.has(cand.g)) { log(`g${cand.g} proxy ${proxyLabel(cand.g)} ready again`); proxyDownLogged.delete(cand.g); }
+        slot = cand;
+        break;
+      }
+      if (!proxyDownLogged.has(cand.g)) { log(`g${cand.g} proxy ${proxyLabel(cand.g)} unreachable — holding g${cand.g} launches`); proxyDownLogged.add(cand.g); }
+      skipGroups.add(cand.g);
+    }
+  } else if (busy.size < Q.target_workers) {
+    let k = 1; while (busy.has(k)) k++;
+    if (k <= Q.target_workers) slot = { k, g: chromeGroup(k) };
+  }
+  if (!slot) return;
+  const { k, g } = slot;
   const v = pickNextVillage(Q.villages, { only: ONLY, now, maxPartial: Q.target_workers + 2 });
   if (!v) return;
   // A village whose loop is alive outside the orchestrator: skip it.
@@ -514,7 +655,7 @@ async function tick() {
   }
   if (!(await ensureXvfb(display(k)))) return;
   const useSolver = await ensureSolver();
-  if (!ISOLATED_CHROME && !(await ensureSharedChrome(chromeGroup(k)))) return;
+  if (!ISOLATED_CHROME && !(await ensureSharedChrome(g))) return;
   lastLaunch = now;
   launch(v, k, useSolver);
 }
@@ -596,10 +737,30 @@ async function main() {
   Q = loadQueue();
   delete Q.network_offline;
   for (const v of Q.villages) { if (v.status === 'running') { v.status = 'pending'; delete v.pid; } delete v.external; if (v.offload === 'running') v.offload = 'failed'; }
-  Q.target_workers = +arg('workers', 0) || Q.target_workers || 6;
+  const cliWorkers = +arg('workers', 0);
+  Q.target_workers = cliWorkers || Q.target_workers || 6;
+  if (MULTI_IP) {
+    if (Q.cooldown_until) {
+      if (Date.parse(Q.cooldown_until) > Date.now() && !Q.group_cooldowns['1']) {
+        Q.group_cooldowns['1'] = Q.cooldown_until;
+        log(`migrated active global cooldown into g1 (${proxyLabel(1)}) until ${Q.cooldown_until}`);
+      }
+      Q.cooldown_until = null;
+    }
+    if (!Q.group_block_events['1']?.length && Q.block_events.length) {
+      Q.group_block_events['1'] = [...Q.block_events];
+    }
+    const numGroups = Math.max(PROXIES.length, Math.ceil(Q.target_workers / WORKERS_PER_CHROME));
+    for (let g = 1; g <= numGroups; g++) {
+      const gk = String(g);
+      const wantCap = Math.min(WORKERS_PER_CHROME, Math.max(1, Q.target_workers - (g - 1) * WORKERS_PER_CHROME));
+      if (flag('clear-halt')) delete Q.group_halted[gk];
+      if (cliWorkers || Q.group_targets[gk] === undefined) Q.group_targets[gk] = wantCap;
+    }
+  }
   adopt();
   saveQueue();
-  log(`district-run started (pid ${process.pid}) — worker target ${Q.target_workers}${ONLY ? `, only ${[...ONLY].join(',')}` : ''}${PASS.length ? `, runner args ${PASS.join(' ')}` : ''}; ${Q.villages.filter((v) => v.status === 'pending').length} pending`);
+  log(`district-run started (pid ${process.pid}) — worker target ${Q.target_workers}${MULTI_IP ? ` (proxies: ${PROXIES.map((_, i) => `g${i + 1}=${proxyLabel(i + 1)}`).join(', ')})` : ''}${ONLY ? `, only ${[...ONLY].join(',')}` : ''}${PASS.length ? `, runner args ${PASS.join(' ')}` : ''}; ${Q.villages.filter((v) => v.status === 'pending').length} pending`);
 
   let stopReq = 0;
   const onStop = (now) => () => { stopReq++; drain(now || stopReq > 1); };

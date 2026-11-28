@@ -51,7 +51,7 @@ This document explains **what is running, why each design choice exists, measure
 ### 3.4 Shared `Xvfb :90` + Shared Chrome CDP Pool
 - **Problem**: Running 1 `Xvfb` + 1 full Chrome per worker consumed ~48 processes / 724 threads / 5.9 GB RSS / 1.67 GB PSS across 4 workers.
 - **Fix**: `district-run.mjs` launches one `nice -n 15 Xvfb :90` and one headed Chrome per `--workers-per-chrome=4` workers (`127.0.0.1:9221`, `9222`, ...). Each worker connects via Playwright `connectOverCDP` and opens isolated `BrowserContext`s, keeping `ASP.NET_SessionId` completely isolated per lane (verified 12/12 across 4 simultaneous lanes with zero cookie cross-talk).
-- Fallback: `--isolated-chrome` restores per-worker Xvfb/Chrome; `--proxy=<url>` (or `ANYROR_PROXY`) sets `--proxy-server` per group.
+- Fallback: `--isolated-chrome` restores per-worker Xvfb/Chrome; `--proxy=<url>` (or `ANYROR_PROXY`) sets one proxy, while `--proxies=direct,socks5://127.0.0.1:1088` (or `ANYROR_PROXIES`) assigns one egress per Chrome group (`g1` direct home IP, `g2` via Oracle SOCKS5) with independent per-group 3 h WAF cooldowns so one IP cooling down does not stop the other.
 
 ### 3.5 Zero-Idle Rotation & Started-First Priority
 - **Problem**: Previously a single long-lived `village-loop.sh` held a worker slot idle during its **15–25 minute inter-session pause** (11.5% idle slot waste, plus blocking other villages).
@@ -122,4 +122,4 @@ This document explains **what is running, why each design choice exists, measure
 5. **Known Future Optimization (~600–800 MB PSS savings)**:
    - Each AnyRoR worker currently creates two `BrowserContext`s (`lane` for `fetch()` + `pdfCtx` for `LocalPdfQueue`). Reusing one shared `pdfPage` per Chrome group (or rendering in a second tab inside `lane.ctx`) eliminates duplicate Blink renderer processes per worker.
 6. **Oracle Cloud `hikrec` (`140.245.248.22`, Hyderabad)**:
-   - That VM only has ~952 MB RAM and runs a latency-sensitive CCTV NFS mount (`~/Desktop/projects/hikvision/docs/CLOUD-DISK.md`). **Never run Chrome there.** If another egress IP is ever needed, tunnel `ssh -D 1080` and pass `--proxy=socks5://127.0.0.1:1080` to `district-run.mjs` / `district-ircms.mjs` (~2 MB RAM), or provision an Oracle PAYG Always Free Ampere A1.Flex (4 ARM cores / 24 GB RAM).
+   - That VM only has ~952 MB RAM (~700 MB available) and runs a latency-sensitive CCTV NFS mount (`~/Desktop/projects/hikvision/docs/CLOUD-DISK.md`). **Never run Chrome there.** Running a self-reconnecting SSH SOCKS5 relay (`packages/captcha/runners/ssh-socks-relay.sh 1088 ubuntu@140.245.248.22 ~/.ssh/hikrec_oracle`) uses ~3 MB RAM and gives `district-run.mjs --proxies=direct,socks5://127.0.0.1:1088` a second clean egress IP (4 workers on home IP + 4 workers on Oracle). If even more hosts are needed later, upgrade Oracle to PAYG Always Free Ampere A1.Flex (4 ARM cores / 24 GB RAM).
