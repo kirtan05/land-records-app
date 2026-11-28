@@ -26,11 +26,13 @@
 // Files: output/_district/{queue.json, orchestrator.log, blocks.log, HALT, orchestrator.lock, orchestrator.pid, w<k>.out}
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, appendFileSync, openSync,
-  statSync, readdirSync, cpSync, unlinkSync } from 'node:fs';
-import { join, dirname, basename } from 'node:path';
+  statSync, cpSync, unlinkSync } from 'node:fs';
+import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { REPO } from '../../core/repo-root.mjs';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');
+const isMain = !!process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const ROOT = REPO;
 const OUT = join(ROOT, 'output');
 const D = join(OUT, '_district');
 const STATE_DIR = join(OUT, '_village-state');
@@ -40,11 +42,15 @@ const BLOCKS = join(D, 'blocks.log');
 const HALT = join(D, 'HALT');
 const LOCK = join(D, 'orchestrator.lock');
 const PIDF = join(D, 'orchestrator.pid');
+const SOLVER_SOCK = join(D, 'solver.sock');
 const LOOP = join(ROOT, 'packages/captcha/runners/village-loop.sh');
 const OFFLOAD = join(ROOT, 'packages/captcha/runners/drive-offload.sh');
+const PY = join(ROOT, 'packages/captcha/.venv/bin/python');
+const INFER = join(ROOT, 'packages/captcha/pipeline/infer.py');
 const CASCADES = ['apps/android/app/src/main/assets/cascade/anand_15.json', 'apps/android/app/src/main/assets/cascade/16.json'];
 const BASE_PROFILE = '.chrome-profile-anyror-auto';
-const CHROME_ARGS = process.env.DISTRICT_CHROME_ARGS ?? '--disable-gpu --disable-extensions --mute-audio --renderer-process-limit=2 --disable-background-networking --ozone-platform=x11';
+const CHROME_BIN = process.env.ANYROR_CHROME_BIN || '/opt/google/chrome/chrome';
+const DEFAULT_CHROME_ARGS = '--disable-gpu --disable-extensions --mute-audio --renderer-process-limit=2 --disable-background-networking --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-sync --ozone-platform=x11';
 
 const H = 3600e3, MIN = 60e3;
 const COOLDOWN_MS = 3 * H, RETRY_MS = 30 * MIN, MAX_ATTEMPTS = 3, OFFLOAD_RETRY_MS = 30 * MIN;
@@ -58,7 +64,15 @@ const flag = (k) => opts.includes(`--${k}`);
 const PASS = [...opts.filter((a) => a.startsWith('--runner-arg=')).map((a) => a.slice(13)), ...(dd >= 0 ? argv.slice(dd + 1) : [])];
 const ONLY = arg('only') ? new Set(arg('only').split(',')) : null;
 const NO_OFFLOAD = flag('no-offload'), OFFLOAD_EXISTING = flag('offload-existing');
-const STAGGER_MS = (+arg('stagger', 120) || 0) * 1000;
+const ISOLATED_CHROME = flag('isolated-chrome'), LEGACY_LOOP = flag('legacy-loop');
+const SHARED_DISP = +arg('display', 90) || 90;
+const WORKERS_PER_CHROME = Math.max(1, +arg('workers-per-chrome', 4) || 4);
+const PROXY = arg('proxy', process.env.ANYROR_PROXY || '');
+const CHROME_ARGS = [
+  process.env.DISTRICT_CHROME_ARGS ?? DEFAULT_CHROME_ARGS,
+  PROXY ? `--proxy-server=${PROXY}` : '',
+].filter(Boolean).join(' ');
+const STAGGER_MS = (+arg('stagger', 30) || 0) * 1000;
 
 const ts = () => new Date().toISOString();
 const log = (m) => { mkdirSync(D, { recursive: true }); appendFileSync(LOG, `${ts()} ${m}\n`); if (process.stdout.isTTY) console.log(m); };
@@ -66,12 +80,16 @@ const writeJsonAtomic = (p, o) => { mkdirSync(dirname(p), { recursive: true }); 
 const readJson = (p) => { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; } };
 const alive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const cmdline = (pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch { return []; } };
-const environ = (pid) => { try { return Object.fromEntries(readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter(Boolean).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)])); } catch { return {}; } };
 const pgrep = (re) => { try { return execFileSync('pgrep', ['-f', re], { encoding: 'utf8' }).split('\n').filter(Boolean).map(Number).filter((p) => p !== process.pid); } catch { return []; } };
 const nameOf = (pid) => cmdline(pid).filter((a) => a.startsWith('--name=')).map((a) => a.slice(7)).pop() || 'Bhalej';
 const profileOf = (pid) => cmdline(pid).filter((a) => a.startsWith('--profile=')).map((a) => a.slice(10)).pop() || BASE_PROFILE;
-const display = (k) => 90 + k;
+const workerArgOf = (pid) => { const w = cmdline(pid).filter((a) => a.startsWith('--worker=')).map((a) => +a.slice(9)).pop(); return w || null; };
+const display = (k) => ISOLATED_CHROME ? (SHARED_DISP + k) : SHARED_DISP;
+const chromeGroup = (k) => Math.ceil(k / WORKERS_PER_CHROME);
+const cdpPort = (g) => 9220 + g;
+const cdpUrl = (g) => `http://127.0.0.1:${cdpPort(g)}`;
 const profileFor = (k) => `.chrome-profile-anyror-w${k}`;
+const sharedProfileFor = (g) => `.chrome-profile-anyror-shared-${g}`;
 const fmtDur = (ms) => { if (ms <= 0) return '0m'; const m = Math.round(ms / MIN); return m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m` : `${m}m`; };
 const freeBytes = () => { try { return +execFileSync('df', ['--output=avail', '-B1', ROOT], { encoding: 'utf8' }).trim().split('\n').pop(); } catch { return Infinity; } };
 const gb = (b) => `${(b / 1024 ** 3).toFixed(1)} GB`;
@@ -194,10 +212,10 @@ function status() {
   try { console.log(readFileSync(LOG, 'utf8').trimEnd().split('\n').slice(-5).map((l) => '  ' + l.slice(0, 160)).join('\n')); } catch { console.log('  (none)'); }
 }
 
-// ---------------------------------------------------------------------------- workers
-function ensureProfile(k) {
-  const dst = join(ROOT, profileFor(k));
-  if (existsSync(dst)) return;
+// ---------------------------------------------------------------------------- workers & shared pools
+function ensureProfileDir(relDir) {
+  const dst = join(ROOT, relDir);
+  if (existsSync(dst)) return dst;
   const SKIP = /^(Singleton.*|Cache|Code Cache|GPUCache|ShaderCache|GrShaderCache|GraphiteDawnCache|GPUPersistentCache|DawnCache|DawnGraphiteCache|DawnWebGPUCache|component_crx_cache|extensions_crx_cache|Crashpad|BrowserMetrics.*|Service Worker|optimization_guide_.*|screen_ai|Cookies|Cookies-journal|Sessions|Session Storage|Current Session|Current Tabs|Last Session|Last Tabs)$/;
   cpSync(join(ROOT, BASE_PROFILE), dst, { recursive: true, filter: (src) => !SKIP.test(basename(src)) });
   // The source profile may record an unclean exit; clear it so the copy shows no "Restore pages?" bubble.
@@ -207,42 +225,111 @@ function ensureProfile(k) {
     pr.profile = { ...pr.profile, exit_type: 'Normal', exited_cleanly: true };
     writeFileSync(pf, JSON.stringify(pr));
   } catch { /* no Preferences yet */ }
-  log(`w${k}: created profile ${profileFor(k)} from ${BASE_PROFILE}`);
+  log(`created profile ${relDir} from ${BASE_PROFILE}`);
+  return dst;
 }
-const xvfb = {};   // k -> pid
+const xvfb = {};   // dispNum -> pid
 function xvfbPidFromLock(n) {
   try { const p = +readFileSync(`/tmp/.X${n}-lock`, 'utf8').trim(); return alive(p) && /Xvfb/.test(cmdline(p)[0] || '') ? p : 0; } catch { return 0; }
 }
-async function ensureXvfb(k) {
-  const n = display(k);
-  if (alive(xvfb[k])) return true;
+async function ensureXvfb(n) {
+  if (alive(xvfb[n])) return true;
   const existing = xvfbPidFromLock(n);
-  if (existing) { xvfb[k] = existing; log(`w${k}: reusing Xvfb :${n} (pid ${existing})`); return true; }
-  const c = spawn('nice', ['-n', '15', 'Xvfb', `:${n}`, '-screen', '0', '1400x1000x24', '-nolisten', 'tcp'],
+  if (existing) { xvfb[n] = existing; log(`reusing Xvfb :${n} (pid ${existing})`); return true; }
+  const c = spawn('nice', ['-n', '15', 'Xvfb', `:${n}`, '-screen', '0', '1280x800x24', '-nolisten', 'tcp'],
     { detached: true, stdio: 'ignore' });
   c.unref();
-  xvfb[k] = c.pid;
+  xvfb[n] = c.pid;
   for (let i = 0; i < 20 && !existsSync(`/tmp/.X11-unix/X${n}`); i++) await sleep(250);
-  if (!alive(c.pid)) { log(`w${k}: Xvfb :${n} failed to start`); return false; }
-  log(`w${k}: started Xvfb :${n} (pid ${c.pid})`);
+  if (!alive(c.pid)) { log(`Xvfb :${n} failed to start`); return false; }
+  log(`started Xvfb :${n} (pid ${c.pid})`);
   return true;
 }
+
+let solverProc = null;
+async function ensureSolver() {
+  if (solverProc && alive(solverProc.pid) && existsSync(SOLVER_SOCK)) return true;
+  if (!existsSync(PY) || !existsSync(INFER)) { log('shared solver: python/infer.py missing, workers will spawn own'); return false; }
+  try { if (existsSync(SOLVER_SOCK)) unlinkSync(SOLVER_SOCK); } catch { /* ignore */ }
+  const fd = openSync(join(D, 'solver.out'), 'a');
+  const env = { ...process.env, OMP_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1', MKL_NUM_THREADS: '1' };
+  const c = spawn('nice', ['-n', '15', PY, INFER, '--unix-sock', SOLVER_SOCK, '--threads', '1'],
+    { cwd: ROOT, env, detached: true, stdio: ['ignore', fd, fd] });
+  c.unref();
+  solverProc = c;
+  for (let i = 0; i < 30 && !existsSync(SOLVER_SOCK); i++) await sleep(200);
+  if (!alive(c.pid) || !existsSync(SOLVER_SOCK)) { log('shared solver failed to start'); solverProc = null; return false; }
+  log(`shared solver started (pid ${c.pid}) at ${SOLVER_SOCK}`);
+  return true;
+}
+
+const sharedChromes = {};   // group -> { pid, port }
+async function cdpReady(url) {
+  try {
+    const r = await fetch(`${url}/json/version`, { signal: AbortSignal.timeout(1500) });
+    return r.ok;
+  } catch { return false; }
+}
+async function ensureSharedChrome(g) {
+  const port = cdpPort(g), url = cdpUrl(g);
+  if (sharedChromes[g] && alive(sharedChromes[g].pid) && await cdpReady(url)) return true;
+  if (await cdpReady(url)) {
+    const existing = pgrep(`remote-debugging-port=${port}`)[0] || 0;
+    if (existing) { sharedChromes[g] = { pid: existing, port }; log(`chrome g${g}: reusing pid ${existing} on :${port}`); return true; }
+  }
+  const prof = ensureProfileDir(sharedProfileFor(g));
+  for (const lf of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try { unlinkSync(join(prof, lf)); } catch { /* none */ }
+  }
+  const env = { ...process.env, DISPLAY: `:${SHARED_DISP}`, XDG_SESSION_TYPE: 'x11' };
+  delete env.WAYLAND_DISPLAY;
+  const fd = openSync(join(D, `chrome-g${g}.out`), 'a');
+  const args = [
+    '--window-size=1280,800', '--window-position=0,0', '--no-first-run',
+    '--no-default-browser-check', '--disable-session-crashed-bubble',
+    ...CHROME_ARGS.split(/\s+/).filter(Boolean),
+    `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1',
+    `--user-data-dir=${prof}`, 'about:blank',
+  ];
+  const c = spawn('nice', ['-n', '15', 'ionice', '-c3', CHROME_BIN, ...args],
+    { cwd: ROOT, env, detached: true, stdio: ['ignore', fd, fd] });
+  c.unref();
+  sharedChromes[g] = { pid: c.pid, port };
+  for (let i = 0; i < 40; i++) {
+    if (!alive(c.pid)) break;
+    if (await cdpReady(url)) { log(`chrome g${g}: started (pid ${c.pid}) on :${SHARED_DISP} cdp=${url}`); return true; }
+    await sleep(250);
+  }
+  log(`chrome g${g}: failed to start on :${port}`);
+  try { process.kill(c.pid, 'SIGTERM'); } catch { /* gone */ }
+  delete sharedChromes[g];
+  return false;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = new Map();   // name -> { pid, k, child|null (adopted) }
 
-function launch(v, k) {
-  ensureProfile(k);
-  const env = { ...process.env, DISPLAY: `:${display(k)}`, XDG_SESSION_TYPE: 'x11', ANYROR_CHROME_ARGS: CHROME_ARGS };
+function launch(v, k, useSolverSock) {
+  const disp = display(k);
+  const env = { ...process.env, DISPLAY: `:${disp}`, XDG_SESSION_TYPE: 'x11', ANYROR_CHROME_ARGS: CHROME_ARGS };
   delete env.WAYLAND_DISPLAY;
-  const args = [`--district=${v.district}`, `--taluka=${v.taluka}`, `--village=${v.village}`, `--name=${v.name}`,
-    `--profile=${profileFor(k)}`, ...PASS];
+  if (useSolverSock) env.ANYROR_SOLVER_SOCK = SOLVER_SOCK;
+  const args = [`--district=${v.district}`, `--taluka=${v.taluka}`, `--village=${v.village}`, `--name=${v.name}`, `--worker=${k}`];
+  if (ISOLATED_CHROME) {
+    ensureProfileDir(profileFor(k));
+    args.push(`--profile=${profileFor(k)}`);
+  } else {
+    env.ANYROR_CDP_URL = cdpUrl(chromeGroup(k));
+  }
+  if (!LEGACY_LOOP) args.push('--once');
+  args.push(...PASS);
   const fd = openSync(join(D, `w${k}.out`), 'a');
   const c = spawn('nice', ['-n', '15', 'ionice', '-c3', LOOP, ...args], { cwd: ROOT, env, detached: true, stdio: ['ignore', fd, fd] });
   Object.assign(v, { status: 'running', worker: k, pid: c.pid, started_at: ts(), attempts: v.attempts || 0 });
   delete v.retry_after;
   children.set(v.name, { pid: c.pid, k, child: c });
   c.on('exit', (code, sig) => onExit(v.name, code, sig));
-  log(`w${k}: START ${v.name} (${v.district}/${v.taluka}/${v.village} ${v.taluka_en}) loop pid ${c.pid} on :${display(k)} args ${args.join(' ')}`);
+  log(`w${k}: START ${v.name} (${v.district}/${v.taluka}/${v.village} ${v.taluka_en}) loop pid ${c.pid} on :${disp}${ISOLATED_CHROME ? '' : ` cdp=${env.ANYROR_CDP_URL}`} args ${args.join(' ')}`);
   saveQueue();
 }
 
@@ -251,8 +338,9 @@ function inferExit(name) {
   let t = ''; try { t = readFileSync(join(OUT, `village-loop-${name}.log`), 'utf8').trimEnd().split('\n').slice(-3).join('\n'); } catch { return null; }
   if (/WAF block page/.test(t)) return 3;
   if (/nothing remaining/.test(t)) return 0;
-  const m = /3 failing sessions[\s\S]*?$/.test(t) && t.match(/session exit (\d+)/g);
-  if (m) return +m.pop().split(' ').pop();
+  const m = /session exit (\d+)/g;
+  const hits = [...t.matchAll(m)];
+  if (hits.length) return +hits[hits.length - 1][1];
   return null;
 }
 
@@ -272,7 +360,13 @@ function onExit(name, code, sig) {
     if (!draining) { v.retry_after = new Date(now + RETRY_MS).toISOString(); log(`  ${name} loop was killed — back to pending, not before ${v.retry_after}`); }
   } else if (code === 0) {
     if (v.remaining === 0) { v.status = 'done'; v.finished_at = ts(); v.offload = 'pending'; }
-    else { v.status = 'pending'; v.retry_after = new Date(now + RETRY_MS).toISOString(); }
+    else {
+      // Session finished cleanly with surveys left: rest this village 15–25 min and free the worker slot.
+      const restMs = (15 + Math.random() * 10) * MIN;
+      v.status = 'pending';
+      v.retry_after = new Date(now + restMs).toISOString();
+      log(`  ${name} resting ${Math.round(restMs / MIN)}m until ${v.retry_after}; worker slot w${k} freed`);
+    }
   } else if (code === 3) {
     v.status = 'pending';
     onBlock(v, now);
@@ -330,6 +424,23 @@ function maybeOffload() {
   });
 }
 
+export function pickNextVillage(villages, { only = null, now = Date.now(), maxPartial = Infinity } = {}) {
+  const eligible = villages.filter((x) => x.status === 'pending'
+    && (!only || only.has(x.name))
+    && !x.external
+    && (!x.retry_after || Date.parse(x.retry_after) <= now));
+  if (!eligible.length) return null;
+  const started = eligible
+    .filter((x) => (x.surveys_done || 0) > 0)
+    .sort((a, b) => ((b.surveys_done || 0) / Math.max(1, b.surveys_total || 1))
+      - ((a.surveys_done || 0) / Math.max(1, a.surveys_total || 1)));
+  if (started.length) return started[0];
+  const partialCount = villages.filter((x) => (x.status === 'running' || x.status === 'pending')
+    && (x.surveys_done || 0) > 0 && (x.remaining === undefined || x.remaining > 0)).length;
+  if (partialCount >= maxPartial) return null;
+  return eligible[0];
+}
+
 // ---------------------------------------------------------------------------- scheduler
 let lastLaunch = 0, diskLow = false, cooldownLogged = false;
 async function tick() {
@@ -338,7 +449,10 @@ async function tick() {
   // adopted loops: poll liveness
   for (const [name, w] of [...children]) if (!w.child && !alive(w.pid)) onExit(name, inferExit(name), null);
   // keep Xvfb alive under running workers
-  for (const v of Q.villages) if (v.status === 'running' && !alive(xvfb[v.worker])) { log(`w${v.worker}: Xvfb gone`); await ensureXvfb(v.worker); }
+  for (const v of Q.villages) {
+    const d = display(v.worker);
+    if (v.status === 'running' && !alive(xvfb[d])) { log(`w${v.worker}: Xvfb :${d} gone`); await ensureXvfb(d); }
+  }
   maybeOffload();
   if (existsSync(HALT)) return;
   const cd = Q.cooldown_until && Date.parse(Q.cooldown_until) > now;
@@ -352,29 +466,30 @@ async function tick() {
   if (busy.size >= Q.target_workers) return;
   let k = 1; while (busy.has(k)) k++;
   if (k > Q.target_workers) return;
-  const v = Q.villages.find((x) => x.status === 'pending' && (!ONLY || ONLY.has(x.name)) && !x.external
-    && (!x.retry_after || Date.parse(x.retry_after) <= now));
+  const v = pickNextVillage(Q.villages, { only: ONLY, now, maxPartial: Q.target_workers + 2 });
   if (!v) return;
   // A village whose loop is alive outside the orchestrator: skip it.
   if (pgrep('village-loop\\.sh').some((p) => nameOf(p) === v.name) || pgrep('run-village-anyror\\.mjs').some((p) => nameOf(p) === v.name)) {
     log(`${v.name}: a loop/runner outside the orchestrator is alive — skipping it this run`); v.external = true; return;
   }
-  if (!(await ensureXvfb(k))) return;
+  if (!(await ensureXvfb(display(k)))) return;
+  const useSolver = await ensureSolver();
+  if (!ISOLATED_CHROME && !(await ensureSharedChrome(chromeGroup(k)))) return;
   lastLaunch = now;
-  launch(v, k);
+  launch(v, k, useSolver);
 }
 
 function adopt() {
   for (const p of pgrep('^bash [^ ]*village-loop\\.sh')) {
-    const name = nameOf(p), prof = profileOf(p);
+    const name = nameOf(p), prof = profileOf(p), wArg = workerArgOf(p);
     const m = prof.match(/^\.chrome-profile-anyror-w(\d+)$/);
     const v = Q.villages.find((x) => x.name === name);
     if (!v) continue;
-    if (m) {
-      const k = +m[1];
+    const k = wArg || (m ? +m[1] : null);
+    if (k) {
       Object.assign(v, { status: 'running', worker: k, pid: p });
       children.set(name, { pid: p, k, child: null });
-      const x = xvfbPidFromLock(display(k)); if (x) xvfb[k] = x;
+      const x = xvfbPidFromLock(display(k)); if (x) xvfb[display(k)] = x;
       log(`w${k}: adopted live loop ${name} (pid ${p})`);
     } else { v.external = true; log(`${name}: loop pid ${p} not ours (profile ${prof}) — leaving it alone`); }
   }
@@ -388,7 +503,7 @@ async function drain(now) {
   }
   if (now) for (const p of ourRunners()) { try { process.kill(p, 'SIGTERM'); log(`  SIGTERM runner ${p}`); } catch { /* gone */ } }
 }
-const ourRunners = () => pgrep('run-village-anyror\\.mjs').filter((p) => /^\.chrome-profile-anyror-w\d+$/.test(profileOf(p)));
+const ourRunners = () => pgrep('run-village-anyror\\.mjs').filter((p) => /^\.chrome-profile-anyror-w\d+$/.test(profileOf(p)) || workerArgOf(p) !== null);
 
 async function main() {
   mkdirSync(D, { recursive: true });
@@ -409,13 +524,22 @@ async function main() {
     for (const [t, n] of byT) console.log(`  ${t.padEnd(32)} ${n}`);
     console.log(`already done by state file: ${Q.villages.filter((v) => v.status === 'done' || v.status === 'offloaded').map((v) => v.name).join(', ') || 'none'}`);
     console.log(`in progress (state file, remaining > 0): ${Q.villages.filter((v) => v.remaining > 0).map((v) => `${v.name} ${v.surveys_done}/${v.surveys_total}`).join(', ') || 'none'}`);
-    const next = Q.villages.filter((v) => v.status === 'pending' && (!ONLY || ONLY.has(v.name))).slice(0, N);
+    const sim = Q.villages.map((v) => (v.status === 'running' && !alive(v.pid) ? { ...v, status: 'pending' } : { ...v }));
+    const next = [];
+    for (let i = 0; i < N; i++) {
+      const pick = pickNextVillage(sim, { only: ONLY, now: Date.now(), maxPartial: N + 2 });
+      if (!pick) break;
+      pick.status = 'running';
+      next.push(pick);
+    }
     console.log(`\nfirst ${N} assignments (workers=${N}, stagger ${STAGGER_MS / 1000}s):`);
     next.forEach((v, i) => {
       const k = i + 1;
-      console.log(`  w${k} :${display(k)} ${profileFor(k)}${existsSync(join(ROOT, profileFor(k))) ? '' : ' (new copy)'}  ${v.name}  ${v.district_en}/${v.taluka_en}/${v.en}`);
-      console.log(`      DISPLAY=:${display(k)} XDG_SESSION_TYPE=x11 (WAYLAND_DISPLAY unset) ANYROR_CHROME_ARGS="${CHROME_ARGS}"`);
-      console.log(`      nice -n 15 ionice -c3 ${LOOP.replace(ROOT + '/', '')} --district=${v.district} --taluka=${v.taluka} --village=${v.village} --name=${v.name} --profile=${profileFor(k)} ${PASS.join(' ')}`);
+      const g = chromeGroup(k);
+      const prof = ISOLATED_CHROME ? profileFor(k) : sharedProfileFor(g);
+      console.log(`  w${k} :${display(k)} ${prof}${existsSync(join(ROOT, prof)) ? '' : ' (new copy)'}  ${v.name}  ${v.district_en}/${v.taluka_en}/${v.en}`);
+      console.log(`      DISPLAY=:${display(k)} XDG_SESSION_TYPE=x11 (WAYLAND_DISPLAY unset)${ISOLATED_CHROME ? '' : ` ANYROR_CDP_URL=${cdpUrl(g)}`} ANYROR_SOLVER_SOCK=${SOLVER_SOCK}`);
+      console.log(`      nice -n 15 ionice -c3 ${LOOP.replace(ROOT + '/', '')}${LEGACY_LOOP ? '' : ' --once'} --district=${v.district} --taluka=${v.taluka} --village=${v.village} --name=${v.name} --worker=${k}${ISOLATED_CHROME ? ` --profile=${prof}` : ''} ${PASS.join(' ')}`);
     });
     console.log(`\ndisk free ${gb(freeBytes())}; HALT ${existsSync(HALT) ? 'present' : 'absent'}; watchdog ${pgrep('village-watchdog\\.sh').length ? 'ALIVE (would refuse)' : 'not running'}`);
     return;
@@ -453,9 +577,12 @@ async function main() {
   }
   for (const v of Q.villages) if (v.status === 'running') { v.status = 'pending'; delete v.pid; }
   saveQueue();
-  for (const [k, p] of Object.entries(xvfb)) { try { process.kill(p, 'SIGTERM'); log(`w${k}: killed Xvfb :${display(+k)}`); } catch { /* gone */ } }
+  for (const [g, ch] of Object.entries(sharedChromes)) { try { process.kill(ch.pid, 'SIGTERM'); log(`chrome g${g}: killed pid ${ch.pid}`); } catch { /* gone */ } }
+  if (solverProc) { try { process.kill(solverProc.pid, 'SIGTERM'); log(`shared solver killed pid ${solverProc.pid}`); } catch { /* gone */ } }
+  try { if (existsSync(SOLVER_SOCK)) unlinkSync(SOLVER_SOCK); } catch { /* gone */ }
+  for (const [d, p] of Object.entries(xvfb)) { try { process.kill(p, 'SIGTERM'); log(`killed Xvfb :${d}`); } catch { /* gone */ } }
   try { unlinkSync(PIDF); } catch { /* gone */ }
   log('district-run stopped');
   process.exit(0);
 }
-main();
+if (isMain) main();

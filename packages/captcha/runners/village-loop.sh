@@ -28,10 +28,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 RUNNER="$ROOT/packages/captcha/runners/run-village-anyror.mjs"
 
 NAME=Bhalej
-for a in "$@"; do case "$a" in --name=*) NAME="${a#--name=}" ;; esac; done
+ONCE=0
+ARGS=()
 has_max=0
-for a in "$@"; do case "$a" in --max=*) has_max=1 ;; esac; done
-ARGS=("$@")
+for a in "$@"; do
+  case "$a" in
+    --once) ONCE=1 ;;
+    --name=*) NAME="${a#--name=}"; ARGS+=("$a") ;;
+    --max=*) has_max=1; ARGS+=("$a") ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
 [ "$has_max" = 1 ] || ARGS+=(--max=300)
 
 mkdir -p "$ROOT/output/_village-state"
@@ -98,7 +105,7 @@ if [ "$waited" = 1 ]; then
     exit 3
   fi
   if [ "$(remaining)" = 0 ]; then log "nothing remaining — village finished."; exit 0; fi
-  pause
+  [ "$ONCE" = 1 ] || pause
 fi
 
 stuck=0
@@ -117,6 +124,9 @@ while :; do
   if [ "$after" = 0 ]; then
     log "nothing remaining — village finished."
     exit 0
+  fi
+  if [ "$ONCE" = 1 ]; then
+    exit "$code"
   fi
   if [ "$code" -ne 0 ] && [ "$after" = "$before" ]; then
     stuck=$((stuck + 1))
