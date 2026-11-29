@@ -1,0 +1,17 @@
+[Unit]
+Description=Oracle Hyderabad SSH SOCKS5 relay (:1088) for land scrapers
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Desktop/projects/irmsc
+ExecStart=%h/Desktop/projects/irmsc/packages/captcha/runners/ssh-socks-relay.sh 1088 ubuntu@140.245.248.22 %h/.ssh/hikrec_oracle
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target

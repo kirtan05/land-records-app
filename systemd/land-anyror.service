@@ -1,0 +1,20 @@
+[Unit]
+Description=AnyRoR Kheda+Anand scraper (4 home + 4 Oracle SOCKS5)
+After=network-online.target land-socks.service
+Wants=land-socks.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Desktop/projects/irmsc
+ExecStart=/usr/bin/node %h/Desktop/projects/irmsc/packages/captcha/runners/district-run.mjs --workers=8 --workers-per-chrome=4 --proxies=direct,socks5://127.0.0.1:1088
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+KillMode=mixed
+KillSignal=SIGUSR2
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=15
+Nice=15
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

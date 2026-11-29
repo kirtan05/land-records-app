@@ -10,6 +10,12 @@
 | **iRCMS** | `setsid nohup node packages/captcha/runners/district-ircms.mjs --workers=4 >/dev/null 2>&1 </dev/null &` | `node packages/captcha/runners/district-ircms.mjs --status` / `--dry` | `node packages/captcha/runners/district-ircms.mjs --stop` | `Xvfb :95`, 1 Chrome/worker via CDP (`:9231+`, `--workers-per-chrome=1` to avoid non-revenue alert races), auto Drive offload (`drive-offload-ircms.sh`) |
 
 - **Queue & logs**: `output/_district/{queue.json,orchestrator.log,blocks.log,HALT}` (AnyRoR) and `output/_district_ircms/{queue.json,orchestrator.log,blocks.log,HALT}` (iRCMS).
+- **Systemd user services (auto-start on boot + `hq` widget pause/data-saver):** Units live in `systemd/land-{socks,anyror,ircms}.service` and symlink into `~/.config/systemd/user/`:
+  ```bash
+  systemctl --user status land-socks.service land-anyror.service land-ircms.service
+  systemctl --user stop land-anyror.service     # pauses cleanly via SIGUSR2
+  systemctl --user start land-anyror.service    # resumes immediately
+  ```
 - **WAF / network recovery**: Both orchestrators halt automatic launches on `HALT` (`>3` exit-3 WAF blocks in 24 h; clear with `--clear-halt`) and apply a 15-minute `site_pause_until` on exit 4 (site/network outage) without burning village attempts.
 - **Manual offload check**: `packages/captcha/runners/drive-offload.sh --dry <Village> <DISTRICT_EN> <Taluka_en>` (AnyRoR) and `packages/captcha/runners/drive-offload-ircms.sh <StateName> <DISTRICT_EN> <Taluka_en> <Village_en> --dry` (iRCMS) verify what would be archived to `gdrive5tb:landdesk-scrape/{anyror,ircms}/` (JSON files stay on local disk; PDFs/HTMLs move into verified `.tar.zst` archives).
 

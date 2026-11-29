@@ -1,0 +1,19 @@
+[Unit]
+Description=iRCMS Kheda+Anand scraper (4 workers + Drive offload)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Desktop/projects/irmsc
+ExecStart=/usr/bin/node %h/Desktop/projects/irmsc/packages/captcha/runners/district-ircms.mjs --workers=4
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=15
+Nice=15
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
